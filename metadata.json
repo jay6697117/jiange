@@ -1,6 +1,8 @@
 {
-  "name": "",
-  "description": "",
+  "name": "守卫剑阁：横扫八荒",
+  "description": "完整复刻经典防守神图《守卫剑阁-横扫八荒》玩法的皇室卡通演武盘ARPG游戏，融合孔明守阁、五灵神兽、双包切装、神器铸造与军令锦囊策略。",
   "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
 }
