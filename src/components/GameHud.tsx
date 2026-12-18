@@ -84,28 +84,51 @@ export const GameHud: React.FC<GameHudProps> = ({
     const sx = w / WORLD_WIDTH;
     const sy = h / WORLD_HEIGHT;
 
-    ctx.fillStyle = '#3B5C3A';
+    // Stylized parchment-emerald Shu canyon minimap
+    const bg = ctx.createLinearGradient(0, 0, 0, h);
+    bg.addColorStop(0, '#3C6A3B');
+    bg.addColorStop(1, '#2B4E2D');
+    ctx.fillStyle = bg;
     ctx.fillRect(0, 0, w, h);
 
-    // Main Jiange canyon strip
-    ctx.fillStyle = '#B8A078';
+    // 4 sculpted wing plateaus
+    ctx.fillStyle = '#6D9548';
+    ctx.beginPath();
+    ctx.roundRect(120 * sx, 220 * sy, 580 * sx, 560 * sy, 6);
+    ctx.fill();
+    ctx.fillStyle = '#B49160';
+    ctx.beginPath();
+    ctx.roundRect(140 * sx, 1090 * sy, 580 * sx, 480 * sy, 6);
+    ctx.fill();
+    ctx.fillStyle = '#3E7A6A';
+    ctx.beginPath();
+    ctx.roundRect(1680 * sx, 720 * sy, 640 * sx, 920 * sy, 6);
+    ctx.fill();
+    ctx.fillStyle = '#4B4566';
+    ctx.beginPath();
+    ctx.roundRect(1680 * sx, 140 * sy, 640 * sx, 500 * sy, 6);
+    ctx.fill();
+
+    // Mountain stream
+    ctx.fillStyle = '#0EA5E9';
+    ctx.beginPath();
+    ctx.roundRect(1400 * sx, 1470 * sy, 290 * sx, 280 * sy, 8);
+    ctx.fill();
+
+    // Main Jiange sandstone pass
+    ctx.fillStyle = '#D5BC90';
     ctx.fillRect(1080 * sx, 90 * sy, 240 * sx, 1340 * sy);
+    ctx.fillStyle = '#25396B';
+    ctx.fillRect(1060 * sx, 76 * sy, 280 * sx, 48 * sy);
 
-    // 4 wing markers
-    ctx.fillStyle = 'rgba(136,170,99,0.5)';
-    ctx.fillRect(120 * sx, 220 * sy, 560 * sx, 560 * sy);
-    ctx.fillStyle = 'rgba(185,152,110,0.5)';
-    ctx.fillRect(140 * sx, 1100 * sy, 560 * sx, 480 * sy);
-    ctx.fillStyle = 'rgba(56,189,248,0.28)';
-    ctx.fillRect(1680 * sx, 720 * sy, 640 * sx, 920 * sy);
-    ctx.fillStyle = 'rgba(168,85,247,0.28)';
-    ctx.fillRect(1680 * sx, 140 * sy, 640 * sx, 500 * sy);
-
-    // Kongming jade star
+    // Kongming jade altar beacon
     ctx.fillStyle = '#34D399';
+    ctx.strokeStyle = '#ECFDF5';
+    ctx.lineWidth = 1.4;
     ctx.beginPath();
     ctx.arc(KONGMING_POS.x * sx, KONGMING_POS.y * sy, 5, 0, Math.PI * 2);
     ctx.fill();
+    ctx.stroke();
 
     // Enemies
     for (const e of st.enemies) {
@@ -118,17 +141,26 @@ export const GameHud: React.FC<GameHudProps> = ({
             : e.isBoss
               ? '#FF2222'
               : '#EF4444';
-      const r = e.isBoss ? 4 : e.policy === 'stealth_assassin' ? 3.5 : 2;
+      const r = e.isBoss ? 4 : e.policy === 'stealth_assassin' ? 3.5 : 2.2;
       ctx.beginPath();
       ctx.arc(e.x * sx, e.y * sy, r, 0, Math.PI * 2);
       ctx.fill();
     }
 
+    // Live camera viewport frame
+    const camW = Math.min(WORLD_WIDTH, window.innerWidth) * sx;
+    const camH = Math.min(WORLD_HEIGHT, window.innerHeight) * sy;
+    const vx = Math.max(0, Math.min(w - camW, st.cameraX * sx - camW / 2));
+    const vy = Math.max(0, Math.min(h - camH, st.cameraY * sy - camH / 2));
+    ctx.strokeStyle = 'rgba(255, 248, 210, 0.72)';
+    ctx.lineWidth = 1.2;
+    ctx.strokeRect(vx, vy, camW, camH);
+
     // Hero bright gold dot
     if (!st.hero.dead) {
       ctx.fillStyle = '#FDE047';
       ctx.strokeStyle = '#1C110A';
-      ctx.lineWidth = 1.5;
+      ctx.lineWidth = 1.6;
       ctx.beginPath();
       ctx.arc(st.hero.x * sx, st.hero.y * sy, 4.5, 0, Math.PI * 2);
       ctx.fill();
@@ -496,12 +528,12 @@ export const GameHud: React.FC<GameHudProps> = ({
                       if (!sk.isPassive) onCastSkill(idx as 0 | 1 | 2 | 3);
                     }}
                     title={`${sk.name}：${sk.description}`}
-                    className={`relative w-[56px] h-[52px] rounded-xl border-2 flex flex-col items-center justify-center p-1 cursor-pointer transition-transform active:scale-95 ${
+                    className={`relative min-w-[66px] h-[54px] rounded-xl border-2 flex flex-col items-center justify-center px-1.5 py-1 cursor-pointer transition-transform active:scale-95 ${
                       sk.isPassive
                         ? 'bg-[#281B12] border-[#6F5230] text-[#D8C29D]'
                         : disabled
                           ? 'bg-[#23140D] border-[#593B20] text-[#8E765A]'
-                          : 'bg-[#3C2214] border-[#FFD452] text-[#FFF7DC] hover:brightness-110'
+                          : 'bg-[#3C2214] border-[#FFD452] text-[#FFF7DC] hover:brightness-110 shadow-[0_3px_0_#241208]'
                     }`}
                   >
                     <span
@@ -510,13 +542,15 @@ export const GameHud: React.FC<GameHudProps> = ({
                     >
                       {idx === 1 ? '空格' : sk.key}
                     </span>
-                    <span className="text-[11px] font-black leading-tight mt-0.5 truncate max-w-full">
+                    <span className="text-[11px] font-black leading-tight mt-0.5 whitespace-nowrap">
                       {sk.name.slice(0, 4)}
                     </span>
-                    {!sk.isPassive && (
-                      <span className="text-[9px] text-[#93C5FD] tabular-nums leading-none">
+                    {!sk.isPassive ? (
+                      <span className="text-[9px] text-[#93C5FD] tabular-nums leading-none mt-0.5">
                         {cd > 0 ? `${cd.toFixed(1)}s` : `${sk.manaCost}蓝`}
                       </span>
+                    ) : (
+                      <span className="text-[9px] text-[#A7F3D0] leading-none mt-0.5">被动</span>
                     )}
                   </button>
                 );
@@ -659,7 +693,7 @@ export const GameHud: React.FC<GameHudProps> = ({
                       onCastMandate(idx as 0 | 1 | 2);
                     }}
                     title={`${card.name}（消耗 ${card.cost} 军令）：${card.shortEffect}`}
-                    className={`relative w-[78px] rounded-xl p-1.5 border-2 text-center transition-transform cursor-pointer ${
+                    className={`relative w-[86px] rounded-xl p-1.5 border-2 text-center transition-transform cursor-pointer ${
                       ready
                         ? 'bg-[#3C2214] border-[#FFD452] hover:-translate-y-1 shadow-[0_4px_0_#241208]'
                         : 'bg-[#22130C] border-[#593B20] opacity-65 cursor-not-allowed'
@@ -668,20 +702,30 @@ export const GameHud: React.FC<GameHudProps> = ({
                     <div className="flex items-center justify-between text-[10px] font-black leading-none">
                       <span className="text-[#E6D5B8]">[{hotkey}]</span>
                       <span
-                        className="px-1 rounded text-[#091826] tabular-nums"
+                        className="px-1.5 py-0.5 rounded text-[#091826] tabular-nums"
                         style={{ backgroundColor: ready ? '#38BDF8' : '#64748B' }}
                       >
                         {card.cost}
                       </span>
                     </div>
                     <div
-                      className="text-[11px] font-black mt-1 leading-tight truncate"
+                      className="text-[11px] font-black mt-1 leading-tight whitespace-nowrap"
                       style={{ color: card.color }}
                     >
                       {card.name}
                     </div>
-                    <div className="text-[9px] text-[#DFC8A2] mt-0.5 line-clamp-1">
-                      {cd > 0 ? `冷却 ${cd.toFixed(0)}s` : card.shortEffect.slice(0, 6)}
+                    <div className="text-[9px] text-[#DFC8A2] mt-0.5 whitespace-nowrap">
+                      {cd > 0
+                        ? `冷却 ${cd.toFixed(0)}s`
+                        : card.id === 'xuanwu_taunt'
+                          ? '召唤嘲讽石灵'
+                          : card.id === 'fire_barrels'
+                            ? '范围烈焰灼烧'
+                            : card.id === 'wooden_ox'
+                              ? '修城回血增金'
+                              : card.id === 'swift_march'
+                                ? '全速攻速狂飙'
+                                : '天雷破魔眩晕'}
                     </div>
                   </button>
                 );

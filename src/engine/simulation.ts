@@ -978,10 +978,22 @@ export function applyDamageToEnemy(
   if (isCrit) {
     state.hitstop = Math.max(state.hitstop, 0.032);
     state.cameraTrauma = Math.min(1, state.cameraTrauma + 0.16);
-    spawnBurst(state, enemy.x, enemy.y, '#FDE047', 10, 160, 6);
+    spawnBurst(state, enemy.x, enemy.y, '#FDE047', 14, 195, 6.5);
+    spawnParticle(state, {
+      x: enemy.x,
+      y: enemy.y,
+      vx: 0,
+      vy: 0,
+      size: 64,
+      color: '#FDE047',
+      maxLife: 0.24,
+      gravity: 0,
+      shape: 'ring',
+      angle: 0,
+    });
     pushSound(state, 'crit', 1.0);
   } else {
-    spawnBurst(state, enemy.x, enemy.y, enemy.color, 4, 95, 4);
+    spawnBurst(state, enemy.x, enemy.y, '#FEF08A', 5, 115, 4.5);
   }
 
   if (enemy.hp <= 0) {
@@ -1465,7 +1477,19 @@ export function castMandateCard(state: GameState, handIdx: 0 | 1 | 2): { ok: boo
       hitFlash: 0,
       attackAnim: 0,
     });
-    spawnBurst(state, sx, sy, '#0EA5E9', 22, 180, 7);
+    spawnBurst(state, sx, sy, '#38BDF8', 26, 200, 7.5);
+    spawnParticle(state, {
+      x: sx,
+      y: sy,
+      vx: 0,
+      vy: 0,
+      size: 165,
+      color: '#38BDF8',
+      maxLife: 0.42,
+      gravity: 0,
+      shape: 'ring',
+      angle: 0,
+    });
     spawnFloatingText(state, sx, sy - 20, '军令·玄武镇岳!', '#38BDF8', true);
   } else if (cardId === 'fire_barrels') {
     // Drop on nearest enemy threat to Kongming or hero
@@ -1488,7 +1512,19 @@ export function castMandateCard(state: GameState, handIdx: 0 | 1 | 2): { ok: boo
       piercesMagicImmunity: true,
       slowPct: 0.38,
     });
-    spawnBurst(state, fx, fy, '#F97316', 24, 190, 7);
+    spawnBurst(state, fx, fy, '#F97316', 30, 220, 8);
+    spawnParticle(state, {
+      x: fx,
+      y: fy,
+      vx: 0,
+      vy: 0,
+      size: 190,
+      color: '#FB923C',
+      maxLife: 0.42,
+      gravity: 0,
+      shape: 'ring',
+      angle: 0,
+    });
     spawnFloatingText(state, fx, fy - 20, '军令·八阵火油!', '#FB923C', true);
   } else if (cardId === 'wooden_ox') {
     const kHeal = Math.round(state.kongming.maxHp * 0.25);
@@ -1498,12 +1534,36 @@ export function castMandateCard(state: GameState, handIdx: 0 | 1 | 2): { ok: boo
     }
     const goldBonus = Math.round(450 * lvlMult);
     state.gold += goldBonus;
-    spawnBurst(state, state.kongming.x, state.kongming.y, '#F59E0B', 20, 150, 6);
+    spawnBurst(state, state.kongming.x, state.kongming.y, '#FDE047', 24, 170, 7);
+    spawnParticle(state, {
+      x: state.kongming.x,
+      y: state.kongming.y,
+      vx: 0,
+      vy: 0,
+      size: 150,
+      color: '#FDE047',
+      maxLife: 0.4,
+      gravity: 0,
+      shape: 'ring',
+      angle: 0,
+    });
     spawnFloatingText(state, state.kongming.x, state.kongming.y - 24, `木牛流马 +${goldBonus}金 修城!`, '#FDE047', true);
   } else if (cardId === 'swift_march') {
     state.hero.hasteTimer = Math.max(state.hero.hasteTimer, 6.5);
     recalcHeroStats(state);
-    spawnBurst(state, state.hero.x, state.hero.y, '#10B981', 18, 160, 6);
+    spawnBurst(state, state.hero.x, state.hero.y, '#34D399', 22, 180, 6.5);
+    spawnParticle(state, {
+      x: state.hero.x,
+      y: state.hero.y,
+      vx: 0,
+      vy: 0,
+      size: 110,
+      color: '#34D399',
+      maxLife: 0.36,
+      gravity: 0,
+      shape: 'ring',
+      angle: 0,
+    });
     spawnFloatingText(state, state.hero.x, state.hero.y - 24, '奇门疾行 · 攻速狂飙!', '#34D399', true);
   } else if (cardId === 'sky_thunder') {
     const target =
@@ -2319,17 +2379,26 @@ function updateHero(state: GameState, input: InputState, dt: number): void {
           true,
         );
         spawnParticle(state, {
-          x: h.x + Math.cos(h.facing) * 44,
-          y: h.y + Math.sin(h.facing) * 44,
-          vx: Math.cos(h.facing) * 20,
-          vy: Math.sin(h.facing) * 20,
-          size: h.musouTimer > 0 ? 78 : 54,
+          x: h.x + Math.cos(h.facing) * 38,
+          y: h.y + Math.sin(h.facing) * 38,
+          vx: Math.cos(h.facing) * 24,
+          vy: Math.sin(h.facing) * 24,
+          size: h.musouTimer > 0 ? 84 : 62,
           color: h.musouTimer > 0 ? '#FDE047' : def.colorSecondary,
-          maxLife: 0.18,
+          maxLife: 0.22,
           gravity: 0,
           shape: 'slash',
           angle: h.facing,
         });
+        spawnBurst(
+          state,
+          target.x,
+          target.y - 8,
+          isCrit ? '#FDE047' : def.colorSecondary,
+          isCrit ? 10 : 5,
+          170,
+          5.5,
+        );
 
         if (h.derived.cleavePct > 0) {
           const nearby = enemySpatialGrid.queryRadius(target.x, target.y, 125, queryScratch);
