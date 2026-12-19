@@ -1,14 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { QUIZ_QUESTIONS } from './data';
 import { calculateFinalDamage, computeArmorMultiplier } from './math';
 import {
   addItemToBags,
+  applyDamageToEnemy,
+  turnInHunterPelts,
   answerVillageQuiz,
   buyShopItem,
   castHeroSkill,
   castMandateCard,
   countItemInBags,
   createGameState,
+  openNpcSession,
+  currentVillageQuestion,
+  upgradeMengdaCity,
+  fortifyKongming,
   deliverMengdaLetter,
   forgeRecipe,
   interactGuanlu,
@@ -28,6 +35,92 @@ const IDLE_INPUT: InputState = {
   mouseWorldX: 1200,
   mouseWorldY: 1000,
 };
+
+
+function nearNpc(state: ReturnType<typeof createGameState>, id: 'village_chief' | 'hunter' | 'mengda' | 'guanlu'): number {
+  const npc = state.npcs.find((n) => n.id === id)!;
+  state.hero.x = npc.x; state.hero.y = npc.y;
+  return openNpcSession(state, id)!;
+}
+
+test('NPC sessions enforce distance, identity, movement and replay boundaries', () => {
+  const state = createGameState({ heroId: 'jiangwei', difficulty: 'standard', seed: 42 });
+  const npc = state.npcs.find((n) => n.id === 'village_chief')!;
+  state.hero.x = npc.x + 135; state.hero.y = npc.y;
+  assert.equal(openNpcSession(state, npc.id), null);
+  state.hero.x = npc.x + 134;
+  const session = openNpcSession(state, npc.id)!;
+  const q = currentVillageQuestion(state)!;
+  assert.equal(answerVillageQuiz(state, -1, 0, session).ok, false);
+  assert.equal(answerVillageQuiz(state, q, 99, session).ok, false);
+  assert.equal(answerVillageQuiz(state, q, QUIZ_QUESTIONS[q].correctIdx, session).ok, true);
+  assert.equal(answerVillageQuiz(state, q, 0, session).ok, false);
+  assert.equal(deliverMengdaLetter(state, session).ok, false);
+  state.wave = 4;
+  const q2 = currentVillageQuestion(state)!;
+  assert.notEqual(q, q2);
+  assert.equal(answerVillageQuiz(state, q, 0, session).ok, false);
+  const hp = state.kongming.maxHp;
+  assert.equal(answerVillageQuiz(state, q2, (QUIZ_QUESTIONS[q2].correctIdx + 1) % 3, session).correct, false);
+  assert.equal(state.kongming.maxHp, hp);
+  state.wave = 7;
+  assert.notEqual(currentVillageQuestion(state), q2);
+  warpToZone(state, 'village');
+  assert.equal(answerVillageQuiz(state, currentVillageQuestion(state)!, 0, session).ok, false);
+});
+
+test('Mengda delivery and expansion are separate and retry safe', () => {
+  const state = createGameState({ heroId: 'jiangwei', difficulty: 'standard', seed: 3 });
+  state.quests.letter = 'carried';
+  const id = nearNpc(state, 'mengda');
+  const max = state.kongming.maxHp, hp = state.kongming.hp, armor = state.kongming.armor;
+  const gold = state.gold, wood = state.wood;
+  assert.equal(deliverMengdaLetter(state, id).ok, true);
+  assert.equal(deliverMengdaLetter(state, id).ok, false);
+  assert.equal(state.quests.letter, 'delivered');
+  assert.equal(state.gold, gold + 1500); assert.equal(state.wood, wood + 15);
+  assert.equal(state.kongming.maxHp, max + 3500); assert.equal(state.kongming.hp, hp + 3500); assert.equal(state.kongming.armor, armor + 6);
+  state.gold = 10000; state.wood = 100;
+  assert.equal(upgradeMengdaCity(state, id).ok, false);
+  const upgrade = nearNpc(state, 'mengda');
+  assert.equal(upgradeMengdaCity(state, upgrade).ok, true);
+  assert.equal(upgradeMengdaCity(state, upgrade).ok, false);
+});
+
+test('fortification preserves blessed reflection on all difficulties', () => {
+  for (const difficulty of ['casual', 'standard', 'hell'] as const) {
+    for (const first of [true, false]) {
+      const state = createGameState({ heroId: 'jiangwei', difficulty, seed: 8 });
+      state.gold = 100000; state.wood = 1000;
+      const id = nearNpc(state, 'guanlu');
+      state.hero.derived.hasDemonGodSet = true;
+      if (first) assert.equal(fortifyKongming(state).ok, true);
+      assert.equal(interactGuanlu(state, 'demon_god', id).ok, true);
+      if (!first) assert.equal(fortifyKongming(state).ok, true);
+      assert.equal(state.kongming.reflectPct, 0.5);
+    }
+  }
+});
+
+test('quest drops work with full bags and pelt overflow has its own value', () => {
+  const state = createGameState({ heroId: 'jiangwei', difficulty: 'standard', seed: 12 });
+  state.hero.bags[0].fill('steel_blade'); state.hero.bags[1].fill('steel_blade');
+  const enemy = state.enemies[0];
+  enemy.dropItemId = 'yadan_letter'; enemy.dropChance = 1; enemy.goldBounty = 0; enemy.woodBounty = 0; enemy.xpBounty = 0;
+  const gold = state.gold;
+  applyDamageToEnemy(state, enemy, 1e9, 'pure', true);
+  assert.equal(state.quests.letter, 'carried'); assert.equal(state.gold, gold);
+  assert.equal(countItemInBags(state, 'yadan_letter'), 0);
+  const peltEnemy = state.enemies[1];
+  peltEnemy.dropItemId = 'beast_pelt'; peltEnemy.dropChance = 1; peltEnemy.goldBounty = 0; peltEnemy.woodBounty = 0; peltEnemy.xpBounty = 0;
+  applyDamageToEnemy(state, peltEnemy, 1e9, 'pure', true);
+  assert.equal(state.gold, gold + 175);
+  state.hero.bags[0][0] = 'beast_pelt';
+  const hunter = nearNpc(state, 'hunter');
+  const wood = state.wood;
+  assert.equal(turnInHunterPelts(state, hunter).ok, true);
+  assert.equal(state.gold, gold + 525); assert.equal(state.wood, wood + 3);
+});
 
 test('WC3 armor curve: positive reduction and negative armor shred amplification', () => {
   assert.equal(Number(computeArmorMultiplier(0).toFixed(3)), 1);
@@ -100,7 +193,8 @@ test('forging tree consumes ingredients and produces Qinggang Sword and Demon Go
   assert.equal(forgeRecipe(state, 'rec_demon_god').ok, true);
   assert.equal(state.hero.derived.hasDemonGodSet, true);
   const hpBefore = state.kongming.maxHp;
-  const bless = interactGuanlu(state, 'demon_god');
+  const session = nearNpc(state, 'guanlu');
+  const bless = interactGuanlu(state, 'demon_god', session);
   assert.equal(bless.ok, true);
   assert.ok(state.kongming.maxHp > hpBefore * 2, 'Guanlu must massively fortify Kongming');
 });
@@ -108,10 +202,12 @@ test('forging tree consumes ingredients and produces Qinggang Sword and Demon Go
 test('quests: village quiz, turtle eye black market unlock, and Mengda new city', () => {
   const state = createGameState({ heroId: 'jiangwei', difficulty: 'standard', seed: 99 });
   const g0 = state.gold;
-  const q1 = answerVillageQuiz(state, 0, 0); // correct
+  const chief = nearNpc(state, 'village_chief');
+  const question = currentVillageQuestion(state)!;
+  const q1 = answerVillageQuiz(state, question, QUIZ_QUESTIONS[question].correctIdx, chief);
   assert.equal(q1.ok, true);
   assert.equal(q1.correct, true);
-  assert.equal(state.gold, g0 + 1000);
+  assert.equal(state.gold, g0 + 400);
 
   // Black market blocked before Turtle Eye
   state.gold = 5000;
@@ -120,15 +216,18 @@ test('quests: village quiz, turtle eye black market unlock, and Mengda new city'
 
   // Complete Turtle Eye
   state.quests.baihuSlain = true;
-  state.quests.xuanwuSlain = true;
   addItemToBags(state, 'xuanwu_armor');
-  assert.equal(triggerTurtleEye(state).ok, true);
+  assert.equal(triggerTurtleEye(state, chief).ok, false);
+  state.quests.xuanwuSlain = true;
+  state.hero.bags.forEach((bag) => { const index = bag.indexOf('xuanwu_armor'); if (index >= 0) bag[index] = null; });
+  assert.equal(triggerTurtleEye(state, chief).ok, true);
   assert.equal(state.quests.turtleEyeDone, true);
   assert.equal(buyShopItem(state, 'revive_ankh').ok, true);
 
   // Mengda New City delivery
-  addItemToBags(state, 'yadan_letter');
-  const deliver = deliverMengdaLetter(state);
+  state.quests.letter = 'carried';
+  const mengda = nearNpc(state, 'mengda');
+  const deliver = deliverMengdaLetter(state, mengda);
   assert.equal(deliver.ok, true);
   assert.equal(state.quests.newCityOpened, true);
 });

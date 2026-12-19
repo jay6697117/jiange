@@ -1,36 +1,38 @@
 import React, { useEffect, useRef } from 'react';
 import {
-  AlertTriangle,
-  ArrowLeftRight,
-  FastForward,
-  Flame,
-  Hammer,
-  MessageSquare,
-  Pause,
-  RotateCcw,
-  Shield,
-  Volume2,
-  VolumeX,
+  ArrowLeftRight, Backpack, Coins, Crown, Droplets, Flame, Hammer, HeartPulse, House,
+  Map, MessageSquare, Move, Pause, RotateCcw, Shield, ShieldCheck, ShieldHalf,
+  Sparkles, Swords, TreePine, Volume2, VolumeX, Wind, X, Zap,
 } from 'lucide-react';
 import {
-  HERO_DEFINITIONS,
-  ITEMS,
-  KONGMING_POS,
-  MANDATE_CARDS,
-  NPCS,
-  WORLD_HEIGHT,
-  WORLD_WIDTH,
-  ZONE_WARPS,
+  HERO_DEFINITIONS, ITEMS, KONGMING_POS, MANDATE_CARDS, NPCS, SKILL_KEYS, WAVES,
+  WORLD_HEIGHT, WORLD_WIDTH, ZONE_WARPS,
 } from '../engine/data';
-import { GameState, HudSnapshot, NpcEntity, ZoneId } from '../engine/types';
+import { mandateReserve, normalizeElixir } from '../engine/mandates';
+import { earlyBonus } from '../engine/opening';
+import { skillDescription } from './skillDescription';
+import type { GameState, HudSnapshot, MandateCardId, NpcEntity, ZoneId } from '../engine/types';
+import { GAME_ASSETS } from '../game/assets';
+import { CLEANSE_KEY, MANDATE_KEYS, MANDATE_RESERVE_KEY } from '../game/keys';
+import { getCamera, getViewport, RESERVE_HEIGHT, unproject } from '../game/viewport';
+
+export type HudDrawer = 'map' | 'bag' | null;
+
 
 interface GameHudProps {
   hud: HudSnapshot;
   stateRef: React.MutableRefObject<GameState | null>;
   muted: boolean;
   forgeOpen: boolean;
+  drawer: HudDrawer;
+  onDrawerChange: (drawer: HudDrawer) => void;
+  moveOnly: boolean;
+  onMoveToggle: () => void;
+  notices: Record<string, string>;
   onCastSkill: (idx: 0 | 1 | 2 | 3) => void;
-  onCastMandate: (idx: 0 | 1 | 2) => void;
+  onCastMandate: (idx: 0 | 1 | 2, version: number) => void;
+  onSelectReserve: (choice: 0 | 1, version: number) => void;
+  onOpeningOrder: (choice: 'hero' | 'tower') => void;
   onSwapBags: () => void;
   onClickBagSlot: (bagIdx: 0 | 1, slotIdx: number) => void;
   onMoveBagSlot: (bagIdx: 0 | 1, slotIdx: number) => void;
@@ -46,32 +48,370 @@ interface GameHudProps {
   onMinimapClick: (worldX: number, worldY: number) => void;
 }
 
-export const GameHud: React.FC<GameHudProps> = ({
-  hud,
-  stateRef,
-  muted,
-  forgeOpen,
-  onCastSkill,
-  onCastMandate,
-  onSwapBags,
-  onClickBagSlot,
-  onMoveBagSlot,
-  onUseQuickConsumable,
-  onWarp,
-  onCallWaveEarly,
-  onCycleSpeed,
-  onToggleForge,
-  onOpenNpc,
-  onToggleMute,
-  onPause,
-  onRestart,
-  onMinimapClick,
-}) => {
-  const miniCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const heroDef = HERO_DEFINITIONS[hud.hero.id];
-  const nearbyNpc = hud.nearbyNpcId ? NPCS.find((n) => n.id === hud.nearbyNpcId) : null;
+function OxCart({ className }: { className: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M2 8h12l-1.5 6h-9zM5 8V5h6v3M4 14h11l2-9 3 1 2 5-2 1-3-3m-1-6 1 2 4-2" />
+      <circle cx="8" cy="17" r="3.5" />
+      <path d="m17 11-1 6-2 3m3-6 3 6" />
+    </svg>
+  );
+}
 
-  // Render crisp live minimap whenever HUD snapshot updates (10Hz, decoupled from 60fps loop)
+const skillIcons = [Swords, Sparkles, ShieldHalf, Crown];
+const cardIcons = {
+  xuanwu_taunt: ShieldCheck, fire_barrels: Flame, wooden_ox: OxCart,
+  swift_march: Wind, sky_thunder: Zap,
+};
+const quickItems = [
+  { id: 'hp_elixir', key: '1', label: '大还丹', icon: HeartPulse },
+  { id: 'invuln_cloak', key: '2', label: '无敌衣', icon: Shield },
+  { id: 'kongming_aegis', key: '3', label: '天盾符', icon: ShieldCheck },
+];
+const cleanseItemId = 'sun_moon_wheel';
+const zones = Object.keys(ZONE_WARPS) as ZoneId[];
+const openingFeedbackNames = {
+  assassin_rescue: '拦下偷袭',
+  boss_interrupt: '打断读条',
+  boss_quick_kill: '速破首领',
+};
+
+function cooldownText(seconds: number): string {
+  return seconds > 0 ? `${Math.ceil(seconds * 10) / 10}秒` : '就绪';
+}
+
+function Gauge({ value, max, color }: { value: number; max: number; color: string }) {
+  return (
+    <div className="battle-gauge">
+      <div style={{ width: Math.min(100, Math.max(0, 100 * value / max)) + '%', background: color }} />
+    </div>
+  );
+}
+
+const bossBriefing = {
+  whirlwind: ['华雄 · 旋风', '近身起旋，先退'],
+  thunder_storm: ['张角 · 双雷', '二雷重新锁定'],
+  poison_nova: ['雅丹 · 毒阵', '连伤三次，出圈'],
+  iron_charge: ['曹真 · 铁骑', '冲锋时向侧面闪'],
+  meteor_silence: ['司马懿 · 封技', '日月轮可解封'],
+  bahuang_cataclysm: ['吕布 · 八荒', '先避内圈再回身'],
+} as const;
+
+function CommandBar({ hud, onCallWaveEarly, muted, onCycleSpeed, onToggleMute, onPause, onRestart, notices }: GameHudProps) {
+  const { kongming, activeBoss, assassinAlert } = hud;
+  const banner = hud.banners.at(-1);
+  const danger = kongming.hurtAlert || assassinAlert;
+  const warning = [kongming.hurtAlert && '孔明遇袭', assassinAlert && '刺客偷袭'].filter(Boolean).join(' · ');
+  const utilityNotice = notices.npc || notices['skill-2'] || notices['item-' + cleanseItemId]
+    || quickItems.map(item => notices['item-' + item.id]).find(Boolean);
+  const boss = WAVES[hud.wave - 1]?.boss;
+  const tactic = boss && (hud.waveState === 'countdown' || activeBoss) ? bossBriefing[boss.skillType] : null;
+  const headline = utilityNotice || banner?.title || tactic?.[0];
+  let phaseTip: string | undefined;
+  if (activeBoss?.stage === 2 && boss?.skillType === 'bahuang_cataclysm') phaseTip = '避开外环';
+  if (activeBoss?.stage === 2 && boss?.skillType === 'thunder_storm') phaseTip = '二雷已锁定';
+  if (activeBoss?.betweenStages) phaseTip = '可用天雷断二段';
+  const instruction = phaseTip || (danger ? utilityNotice || '按 B 回城驰援'
+    : banner?.subtitle || tactic?.[1] || '拖动行走 · 点敌锁定');
+  const bossHealth = activeBoss && Math.ceil(activeBoss.hp * 100 / activeBoss.maxHp);
+  return (
+    <header className="command-bar battle-ink">
+      <div className="army-wave">
+        <img src={GAME_ASSETS.emblemCrest} alt="" />
+        <div>
+          <strong aria-label={`第 ${hud.wave} 波，共 ${hud.totalWaves} 波`}>
+            <span>第 </span>{hud.wave}/{hud.totalWaves}<span> 波</span>
+          </strong>
+          <div title={hud.waveName}>{hud.waveName.split('·').at(-1)?.trim()}</div>
+        </div>
+      </div>
+      <div className="army-health" title={`孔明生命 ${kongming.hp}/${kongming.maxHp} · 盾 ${kongming.shield} · 甲 ${kongming.armor}`}>
+        <div className="army-vitality">
+          <strong className={kongming.hurtAlert ? 'text-red-300' : 'text-emerald-200'}>
+            {kongming.invulnTimer > 0 ? '无敌' : '孔明'}
+            {kongming.guanluBlessed && <span className="army-wide"> · 天命</span>}
+          </strong>
+          <span>{kongming.hp}<span className="army-wide">/{kongming.maxHp}</span></span>
+          {kongming.shield > 0 && <span className="text-sky-200 flex items-center"><Shield size={14} />{kongming.shield}</span>}
+        </div>
+        <Gauge value={kongming.hp} max={kongming.maxHp} color={kongming.invulnTimer > 0 ? '#FDE047' : kongming.hp / kongming.maxHp < .35 ? '#EF4444' : '#33CEA0'} />
+      </div>
+      {hud.waveState === 'countdown' ? (
+        <button key={hud.wave} data-guard-click type="button" className="army-call" onClick={onCallWaveEarly}>
+          <strong>{Math.ceil(hud.waveTimer)}s</strong>
+          提前宣战
+        </button>
+      ) : activeBoss ? (
+        <div className="army-boss" title={`${activeBoss.name} · ${activeBoss.title} · ${activeBoss.hp}/${activeBoss.maxHp}`}>
+          <strong>{activeBoss.name.split('·').at(-1)?.trim()}</strong>
+          <div>{activeBoss.magicImmune ? '魔免 ' : ''}{bossHealth}%</div>
+          <Gauge value={activeBoss.hp} max={activeBoss.maxHp} color="#fd6653" />
+        </div>
+      ) : (
+        <div className="army-count">斩敌 {hud.kills}<br />连斩 {hud.comboCount}</div>
+      )}
+      <div className="army-news" data-danger={danger} title={danger ? warning : banner?.subtitle}>
+        <strong>{danger ? warning : headline || '守住孔明，击退魏军'}</strong>
+        <div>{instruction}</div>
+      </div>
+      <div className="army-tools">
+        <button type="button" aria-label={`切换倍速 当前 ${hud.timeScale}倍`} onClick={onCycleSpeed}>{hud.timeScale}x</button>
+        <button type="button" aria-label={muted ? '取消静音' : '静音'} onClick={onToggleMute}>
+          {muted ? <VolumeX /> : <Volume2 />}
+        </button>
+        <button type="button" data-guard-click aria-label="重新开始" onClick={onRestart}><RotateCcw /></button>
+      </div>
+      <button type="button" data-guard-click className="army-pause" aria-label="暂停游戏" onClick={onPause}><Pause /></button>
+    </header>
+  );
+}
+
+function HeroVitals({ hero }: { hero: HudSnapshot['hero'] }) {
+  return (
+    <div className="hero-vitals" title={`${hero.name} · 生命 ${hero.hp}/${hero.maxHp} · 法力 ${hero.mp}/${hero.maxMp} · 怒气 ${Math.floor(hero.rage)}%`}>
+      <div className="hero-portrait">
+        <img src={HERO_DEFINITIONS[hero.id].portraitAsset} alt={hero.name} className={hero.dead ? 'grayscale' : ''} />
+      </div>
+      <div className="flex-1 min-w-0">
+        <div className="flex justify-between items-center">
+          {hero.silenceTimer > 0 && !hero.dead
+            ? <strong className="hero-silenced">沉默 {cooldownText(hero.silenceTimer)}</strong>
+            : <strong>{hero.dead ? `${Math.ceil(hero.respawnTimer)}s 复活` : hero.musouTimer > 0 ? '无双中' : hero.name}</strong>}
+          <span className="text-amber-200">{hero.level}级</span>
+        </div>
+        <Gauge value={hero.hp} max={hero.maxHp} color="#61d091" />
+        <div className="grid grid-cols-2 gap-1">
+          <Gauge value={hero.mp} max={hero.maxMp} color="#6fb8ff" />
+          <Gauge value={hero.musouTimer > 0 ? 100 : hero.rage} max={100} color="#ffaf49" />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function CleanseButton({ hud: { hero }, notices, onUseQuickConsumable }: GameHudProps) {
+  const cd = hero.consumableCds[cleanseItemId] ?? 0;
+  const action = 'item-' + cleanseItemId;
+  const label = cd > 0 ? `${Math.ceil(cd)}s` : '净化';
+  return (
+    <button type="button" className="cleanse-key" data-action={action}
+      data-notice={!!notices[action]} data-dim={cd > 0 || hero.dead}
+      aria-label={`日月轮净化 [${CLEANSE_KEY}]${cd > 0 ? '，冷却 ' + cooldownText(cd) : ''}`}
+      title={ITEMS[cleanseItemId].description} onClick={() => onUseQuickConsumable(cleanseItemId)}>
+      {CLEANSE_KEY} · {label}
+    </button>
+  );
+}
+
+function QuickItems(props: GameHudProps) {
+  const { hud: { hero }, onUseQuickConsumable, notices } = props;
+  const hasCleanse = hero.bags.some(bag => bag.includes(cleanseItemId));
+  return (
+    <div className="quick-items" data-cleanse={hasCleanse}>
+      {quickItems.map(({ id, key, label, icon: Icon }) => {
+        const owned = hero.bags.some(bag => bag.includes(id));
+        const cd = hero.consumableCds[id] ?? 0;
+        const action = 'item-' + id;
+        return (
+          <button key={id} type="button" data-action={action} data-notice={!!notices[action]} data-dim={!owned || cd > 0}
+            title={ITEMS[id].description} onClick={() => onUseQuickConsumable(id)}>
+            <span className="flex gap-1 items-center"><Icon size={16} />{key}</span>
+            {cd > 0 ? Math.ceil(cd) + 's' : label}
+          </button>
+        );
+      })}
+      {hasCleanse && <CleanseButton {...props} />}
+    </div>
+  );
+}
+
+function CommandDock(props: GameHudProps) {
+  const { hud, onCastSkill, onCastMandate, moveOnly, onMoveToggle, onWarp, onDrawerChange,
+    onOpenNpc, onToggleForge, forgeOpen, notices } = props;
+  const { hero, nearbyNpcId } = hud;
+  const heroDef = HERO_DEFINITIONS[hero.id];
+  const nearbyNpc = NPCS.find(n => n.id === nearbyNpcId);
+  const passive = heroDef.skills[2];
+  const elixir = normalizeElixir(hud.elixir);
+  const hasCleanse = hero.bags.some(bag => bag.includes(cleanseItemId));
+  return (
+    <div className="command-dock">
+      <div className="battle-ink flank-left" />
+      <div className="battle-ink flank-right" />
+      <HeroVitals hero={hero} />
+      <div className="purse">
+        <div className="flex items-center justify-between gap-1">
+          <span className="flex items-center text-amber-200"><Coins size={16} aria-label="金" />{hud.gold}</span>
+          <span className="flex items-center text-emerald-200"><TreePine size={16} aria-label="木" />{hud.wood}</span>
+        </div>
+        <div className="flex items-center text-sky-200 gap-1">
+          <Droplets size={15} />军令 {Math.floor(elixir)}/{hud.maxElixir}
+          <Gauge value={elixir} max={hud.maxElixir} color="#60cdf8" />
+        </div>
+      </div>
+      <div className="hero-detail">
+        <span>攻 {hero.atk} · 甲 {hero.armor}</span>
+        <span title={passive.description}>{notices['skill-2'] || SKILL_KEYS.E + ' · ' + passive.name}</span>
+      </div>
+      <div className="army-nav">
+        <button data-guard-click type="button" onClick={() => onDrawerChange('map')} aria-label="地图与任务"><Map />地图</button>
+        <button data-guard-click type="button" onClick={() => onDrawerChange('bag')} aria-label="背包与道具"><Backpack />背包</button>
+        {hasCleanse && <CleanseButton {...props} />}
+      </div>
+      <div className="army-ops">
+        <button data-guard-click type="button" onClick={onToggleForge} aria-label="[F] 铸造军需" aria-expanded={forgeOpen}>
+          <Hammer />铸造
+        </button>
+        <button data-guard-click type="button" disabled={!nearbyNpc} aria-label={nearbyNpc ? '[G] ' + nearbyNpc.name : '附近无人物'}
+          title={nearbyNpc?.title} onClick={() => nearbyNpc && onOpenNpc(nearbyNpc.id)}>
+          <MessageSquare />{nearbyNpc ? nearbyNpc.name.slice(-2) : '交谈'}
+        </button>
+      </div>
+      <QuickItems {...props} />
+      <div className="battle-skills">
+        {([0, 1, 3] as const).map(idx => {
+          const skill = heroDef.skills[idx];
+          const Icon = skillIcons[idx];
+          const cd = hero.skillCooldowns[idx];
+          const action = 'skill-' + idx;
+          const notice = notices[action];
+          return (
+            <button key={skill.key} type="button" data-action={action} data-notice={!!notice}
+              data-dim={cd > 0 || hero.mp < skill.manaCost || hero.dead || hero.silenceTimer > 0}
+              title={`${skill.name}：${skillDescription(hud.hero.id, hud.difficulty, idx)}`} style={{ '--tone': skill.color } as React.CSSProperties}
+              onClick={() => onCastSkill(idx)}>
+              <Icon className="action-art" />
+              <span className="action-meta">
+                <kbd>{SKILL_KEYS[skill.key]}</kbd>
+                <span>{cd > 0
+                  ? <><span className="short-cd">{Math.ceil(cd)}s</span><span className="full-cd">{Math.ceil(cd * 10) / 10}s</span></>
+                  : <>{skill.manaCost}<span className="mana-unit">蓝</span></>}</span>
+              </span>
+              <strong>{notice || skill.name}</strong>
+            </button>
+          );
+        })}
+      </div>
+      <div className="battle-cards">
+        {MANDATE_KEYS.map((key, idx) => {
+          const card = MANDATE_CARDS[hud.mandateHand[idx]];
+          const Icon = cardIcons[card.id];
+          const cd = hud.mandateCds[card.id] ?? 0;
+          const action = 'mandate-' + idx;
+          const notice = notices[action];
+          return (
+            <button key={`${hud.mandateVersion}-${key}`} type="button" data-action={action} data-notice={!!notice}
+              data-dim={elixir < card.cost || cd > 0} title={`${card.name}（消耗 ${card.cost} 军令）：${card.shortEffect}`}
+              style={{ '--tone': card.color } as React.CSSProperties}
+              onClick={() => onCastMandate(idx as 0 | 1 | 2, hud.mandateVersion)}>
+              <Icon className="action-art" />
+              <span className="action-meta">
+                <kbd>{key}</kbd>
+                <span>{cd > 0 ? Math.ceil(cd * 10) / 10 + 's' : card.cost + '费'}</span>
+              </span>
+              <strong>{notice || card.name}</strong>
+            </button>
+          );
+        })}
+      </div>
+      <button type="button" data-move-only aria-pressed={moveOnly} aria-label="只移动"
+        title="点亮后再点地面，只移动，不选敌或交谈" className="move-key" onClick={onMoveToggle}>
+        <Move />{moveOnly ? '点地行走' : '移动'}
+      </button>
+      <div className="recall-tools">
+        <button type="button" className="recall-key" aria-label="回城救援 [B]" onClick={() => onWarp('jiange')}>
+          <House />{hero.recallCd > 0 ? Math.ceil(hero.recallCd) + 's' : '回城'}
+        </button>
+        {hasCleanse && <CleanseButton {...props} />}
+      </div>
+    </div>
+  );
+}
+
+function MandateReserve({ hud, onSelectReserve }: GameHudProps) {
+  const reserve = mandateReserve(hud.mandateHand);
+  return (
+    <div className="mandate-reserve battle-ink" role="group" aria-label={`下一张军令候补，按 ${MANDATE_RESERVE_KEY} 切换`}>
+      {([0, 1] as const).map(choice => {
+        const card = MANDATE_CARDS[reserve[choice]];
+        const selected = hud.mandateChoice === choice;
+        const cooldown = cooldownText(hud.mandateCds[card.id] ?? 0);
+        return (
+          <button
+            key={`${hud.mandateVersion}-${choice}`} type="button" data-action={`reserve-${choice}`}
+            aria-pressed={selected} aria-label={`${selected ? '下张' : '候补'} ${card.name}，${card.cost}费，${cooldown}`}
+            title={`下次出牌后补入这张军令，按 ${MANDATE_RESERVE_KEY} 切换。 ${card.shortEffect}`}
+            onClick={() => onSelectReserve(choice, hud.mandateVersion)}
+          >
+            <strong>{card.name}</strong>
+            <span>{selected ? `下张 · ${MANDATE_RESERVE_KEY}` : '候补'} · {card.cost}费 · {cooldown}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function mandateBrief(hud: HudSnapshot, id: MandateCardId, name: string): string {
+  const slot = hud.mandateHand.indexOf(id);
+  if (slot < 0) {
+    return mandateReserve(hud.mandateHand)[hud.mandateChoice] === id
+      ? `${name}已选，先出一张军令`
+      : `点选${name}作为下张军令`;
+  }
+  const cost = MANDATE_CARDS[id].cost;
+  const cd = hud.mandateCds[id] ?? 0;
+  const affordable = normalizeElixir(hud.elixir) >= cost;
+  const status = cd > 0 ? cooldownText(cd) : affordable ? '就绪' : '军令不足';
+  return `${name} ${MANDATE_KEYS[slot]} · ${cost}费 · ${status}${cd > 0 && !affordable ? ' · 军令不足' : ''}`;
+}
+
+function OpeningReport({ hud }: Pick<GameHudProps, 'hud'>) {
+  const event = hud.openingFeedback;
+  return (
+    <>
+      {hud.openingChoice === 'tower' && <p>左箭塔升至2级 · 首分钟实杀 <strong>{hud.openingTowerKills}</strong></p>}
+      {hud.openingChoice === 'hero' && hud.wave === 1 && <p>已迎敌 · 向北拦截斥候</p>}
+      {event && <p title={event.sourceName + ' → ' + event.targetName}>{event.sourceName} · {openingFeedbackNames[event.kind]}{event.targetName}</p>}
+    </>
+  );
+}
+
+function TacticalBriefing({ hud, notices, onOpeningOrder }: GameHudProps) {
+  const bossPrep = hud.waveState === 'countdown' && Boolean(WAVES[hud.wave - 1]?.boss);
+  const xuanwuWarning = bossPrep || hud.assassinAlert || hud.kongming.hurtAlert;
+  if (hud.openingAvailable) {
+    return (
+      <section className="tactical-briefing battle-ink" aria-label="首波开局指令">
+        <p role="status">{notices.opening || `立即开战 · 余 ${Math.ceil(hud.waveTimer)}秒 · 奖 ${earlyBonus(hud.waveTimer)}金`}</p>
+        <div className="opening-orders">
+          <button type="button" data-guard-click data-opening-order="hero" onClick={() => onOpeningOrder('hero')}>
+            <strong>迎敌</strong><span>亲自承伤抢时间</span>
+          </button>
+          <button type="button" data-guard-click data-opening-order="tower" disabled={!hud.openingTowerReady}
+            title="投资箭塔护后路，花450金与4木升级左箭塔" onClick={() => onOpeningOrder('tower')}>
+            <strong>守城</strong><span>450金4木升左塔</span>
+          </button>
+        </div>
+      </section>
+    );
+  }
+  const showReport = hud.wave === 1 || hud.elapsed <= 180;
+  return (
+    <section className="tactical-briefing tactical-report" aria-label="战况">
+      {bossPrep && <p data-mandate-brief="sky_thunder">{mandateBrief(hud, 'sky_thunder', '天雷')}</p>}
+      {xuanwuWarning && <p data-mandate-brief="xuanwu_taunt">{mandateBrief(hud, 'xuanwu_taunt', '玄武')}</p>}
+      {showReport && <OpeningReport hud={hud} />}
+      {!showReport && !xuanwuWarning && hud.waveState === 'countdown' && hud.gold >= 10000 &&
+        hud.towers.every(t => t.level === t.maxLevel) &&
+        <p>四塔已满级 · 4750金买5本力量书增血</p>}
+      {notices.opening && <p role="status">{notices.opening}</p>}
+    </section>
+  );
+}
+
+function BattleMap({ hud, stateRef, onMinimapClick, onWarp }: GameHudProps) {
+  const miniCanvasRef = useRef<HTMLCanvasElement | null>(null);
   useEffect(() => {
     const canvas = miniCanvasRef.current;
     const st = stateRef.current;
@@ -147,14 +487,23 @@ export const GameHud: React.FC<GameHudProps> = ({
       ctx.fill();
     }
 
-    // Live camera viewport frame
-    const camW = Math.min(WORLD_WIDTH, window.innerWidth) * sx;
-    const camH = Math.min(WORLD_HEIGHT, window.innerHeight) * sy;
-    const vx = Math.max(0, Math.min(w - camW, st.cameraX * sx - camW / 2));
-    const vy = Math.max(0, Math.min(h - camH, st.cameraY * sy - camH / 2));
-    ctx.strokeStyle = 'rgba(255, 248, 210, 0.72)';
-    ctx.lineWidth = 1.2;
-    ctx.strokeRect(vx, vy, camW, camH);
+    const camera = getCamera(st, window.innerWidth, window.innerHeight);
+    const corner = unproject(camera, camera.x, camera.y);
+    ctx.strokeStyle = '#fff2c4';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(corner.x * sx, corner.y * sy, camera.width * sx / camera.scale, camera.height * sy / camera.scale);
+
+    // Teammates share the blue field marker and never mask the player's gold dot.
+    for (const ally of st.allies) {
+      if (!ally.teammate || ally.hp <= 0) continue;
+      ctx.fillStyle = '#67e8f9';
+      ctx.strokeStyle = '#0c354e';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(ally.x * sx, ally.y * sy, 3.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
 
     // Hero bright gold dot
     if (!st.hero.dead) {
@@ -176,564 +525,143 @@ export const GameHud: React.FC<GameHudProps> = ({
     e.currentTarget.blur();
   };
 
-  const activeBagItems = hud.hero.bags[hud.hero.activeBag];
-  const hasQuickItem = (id: string) =>
-    hud.hero.bags[0].includes(id) || hud.hero.bags[1].includes(id);
-
   return (
-    <div className="fixed inset-0 z-20 pointer-events-none flex flex-col justify-between p-2.5 sm:p-3">
-      {/* TOP BAR CLUSTER */}
-      <div className="flex items-start justify-between gap-2">
-        {/* Top-Left Compact Quest Objective Tracker */}
-        <div className="hidden md:flex flex-col gap-1 wood-panel rounded-xl px-3 py-2 pointer-events-auto max-w-[235px]">
-          <div className="flex items-center justify-between text-[11px] font-black text-[#FFD452]">
-            <span>剑阁战报 · 连斩 {hud.comboCount}</span>
-            <span className="tabular-nums text-[#4ADE80]">斩敌 {hud.kills}</span>
-          </div>
-          <div className="text-[11px] text-[#E6D4B7] space-y-0.5 leading-tight">
-            <div>
-              {hud.quests.turtleEyeDone ? '✓ 黑市已开眼' : '· 杀白虎+玄武→找村长开眼'}
-            </div>
-            <div>
-              {hud.quests.newCityOpened
-                ? `✓ 孟达新城 Lv.${hud.quests.newCityLevel} 进贡中`
-                : '· 第8波雅丹掉信→交孟达'}
-            </div>
-            <div>
-              {hud.hero.hasExclusive ? '✓ 已铸就英雄专属神器' : '· 打心魔镜像→铸30级专属'}
-            </div>
-          </div>
-        </div>
-
-        {/* Top-Center Primary Wave & Kongming Vitality Plaque */}
-        <div className="flex flex-col items-center gap-1.5 mx-auto">
-          <div className="wood-panel rounded-xl px-3.5 py-2 pointer-events-auto flex flex-wrap items-center justify-center gap-3.5">
-            {/* Wave Readout */}
-            <div className="flex items-center gap-2">
-              <div>
-                <div className="text-[10px] font-bold text-[#DFC8A2] leading-none">
-                  第 {hud.wave}/{hud.totalWaves} 波
-                </div>
-                <div className="text-sm font-black text-[#FFD452] leading-tight whitespace-nowrap">
-                  {hud.waveName}
-                </div>
-              </div>
-              {hud.waveState === 'countdown' && (
-                <button
-                  type="button"
-                  tabIndex={-1}
-                  onClick={(e) => {
-                    e.currentTarget.blur();
-                    onCallWaveEarly();
-                  }}
-                  className="clash-btn-crimson px-2.5 py-1 rounded-lg text-[11px] font-black tabular-nums cursor-pointer whitespace-nowrap"
-                >
-                  {Math.ceil(hud.waveTimer)}s · 提前宣战
-                </button>
-              )}
-            </div>
-
-            <div className="w-px h-7 bg-[#8B6232]/70 hidden sm:block" />
-
-            {/* Kongming HP & Shield Bar */}
-            <div className="min-w-[190px] sm:min-w-[230px]">
-              <div className="flex items-center justify-between text-[11px] font-black mb-0.5">
-                <span
-                  className={`flex items-center gap-1 ${
-                    hud.kongming.hurtAlert ? 'text-[#F87171]' : 'text-[#6EE7B7]'
-                  }`}
-                >
-                  <Shield className="w-3.5 h-3.5" />
-                  诸葛亮{hud.kongming.guanluBlessed ? ' · 天命' : ''}
-                  {hud.kongming.invulnTimer > 0 && ' · 无敌'}
-                </span>
-                <span className="tabular-nums text-[#FFF3D6]">
-                  {hud.kongming.hp}/{hud.kongming.maxHp}
-                  {hud.kongming.shield > 0 ? ` (+${hud.kongming.shield})` : ''}
-                </span>
-              </div>
-              <div className="h-3 rounded-full bg-[#1C100A] border border-[#8B6232] overflow-hidden p-0.5">
-                <div
-                  className="h-full rounded-full transition-all duration-150"
-                  style={{
-                    width: `${Math.max(0, Math.min(100, (hud.kongming.hp / hud.kongming.maxHp) * 100))}%`,
-                    backgroundColor:
-                      hud.kongming.invulnTimer > 0
-                        ? '#FDE047'
-                        : hud.kongming.hp / hud.kongming.maxHp < 0.35
-                          ? '#EF4444'
-                          : '#10B981',
-                  }}
-                />
-              </div>
-            </div>
-          </div>
-
-          {/* Active Wave Boss Bar */}
-          {hud.activeBoss && (
-            <div className="wood-panel rounded-xl px-4 py-1.5 min-w-[290px] sm:min-w-[380px] border-[#EF4444]">
-              <div className="flex items-center justify-between text-xs font-black mb-1">
-                <span className="text-[#FCA5A5]">
-                  {hud.activeBoss.name} · {hud.activeBoss.title}
-                </span>
-                <span className="tabular-nums text-[#FFF3D6]">
-                  {hud.activeBoss.hp.toLocaleString()} / {hud.activeBoss.maxHp.toLocaleString()}
-                </span>
-              </div>
-              <div className="h-2.5 rounded-full bg-[#240B0B] border border-[#991B1B] overflow-hidden">
-                <div
-                  className="h-full bg-[#DC2626] transition-all duration-100"
-                  style={{
-                    width: `${Math.max(0, Math.min(100, (hud.activeBoss.hp / hud.activeBoss.maxHp) * 100))}%`,
-                  }}
-                />
-              </div>
-            </div>
-          )}
-
-          {/* Assassin Ambush Alert Strip */}
-          {hud.assassinAlert && (
-            <div className="px-3.5 py-1 rounded-lg bg-[#581C87] border-2 border-[#FDE047] text-xs font-black text-[#FFF3D6] flex items-center gap-1.5 shadow-lg">
-              <AlertTriangle className="w-4 h-4 text-[#FDE047]" />
-              警报：幽影刺客正沿密道偷袭孔明！按 [B] 回城或甩出 [Z] 玄武镇岳！
-            </div>
-          )}
-
-          {/* Event Banners (Non-blocking) */}
-          {hud.banners.slice(-1).map((b) => (
-            <div
-              key={b.id}
-              className={`px-4 py-1.5 rounded-xl border-2 text-center shadow-lg ${
-                b.tone === 'crimson'
-                  ? 'bg-[#6F1616] border-[#FCA5A5]'
-                  : b.tone === 'jade'
-                    ? 'bg-[#124B36] border-[#6EE7B7]'
-                    : b.tone === 'purple'
-                      ? 'bg-[#43196B] border-[#D8B4FE]'
-                      : 'bg-[#4F2D13] border-[#FFD452]'
-              }`}
-            >
-              <div className="text-sm font-black text-[#FFF7DC]">{b.title}</div>
-              <div className="text-[11px] text-[#F2E2C4]">{b.subtitle}</div>
-            </div>
-          ))}
-        </div>
-
-        {/* Top-Right Compact Utility Icons */}
-        <div className="flex items-center gap-1.5 pointer-events-auto shrink-0">
-          <button
-            type="button"
-            tabIndex={-1}
-            aria-label={`切换倍速 当前 ${hud.timeScale}倍`}
-            onClick={(e) => {
-              e.currentTarget.blur();
-              onCycleSpeed();
-            }}
-            className="wood-panel h-9 px-2.5 rounded-lg text-xs font-black text-[#FFD452] flex items-center gap-1 cursor-pointer hover:brightness-110 tabular-nums whitespace-nowrap"
-          >
-            <FastForward className="w-3.5 h-3.5" />
-            {hud.timeScale}x
-          </button>
-          <button
-            type="button"
-            tabIndex={-1}
-            aria-label={muted ? '取消静音' : '静音'}
-            onClick={(e) => {
-              e.currentTarget.blur();
-              onToggleMute();
-            }}
-            className="wood-panel w-9 h-9 rounded-lg flex items-center justify-center text-[#F8EED8] hover:border-[#FFD452] cursor-pointer"
-          >
-            {muted ? <VolumeX className="w-4 h-4 text-[#F87171]" /> : <Volume2 className="w-4 h-4" />}
-          </button>
-          <button
-            type="button"
-            tabIndex={-1}
-            aria-label="暂停游戏"
-            onClick={(e) => {
-              e.currentTarget.blur();
-              onPause();
-            }}
-            className="wood-panel w-9 h-9 rounded-lg flex items-center justify-center text-[#F8EED8] hover:border-[#FFD452] cursor-pointer"
-          >
-            <Pause className="w-4 h-4" />
-          </button>
-          <button
-            type="button"
-            tabIndex={-1}
-            aria-label="重新开始"
-            onClick={(e) => {
-              e.currentTarget.blur();
-              onRestart();
-            }}
-            className="wood-panel w-9 h-9 rounded-lg flex items-center justify-center text-[#F8EED8] hover:border-[#FFD452] cursor-pointer"
-          >
-            <RotateCcw className="w-4 h-4" />
-          </button>
-        </div>
-      </div>
-
-      {/* BOTTOM TACTICAL COMMAND DOCK */}
-      <div className="flex items-end justify-between gap-2.5">
-        {/* Bottom-Left: Live Minimap + 5-Zone Instant Warp Strip */}
-        <div className="hidden sm:flex flex-col gap-1.5 wood-panel rounded-xl p-2 pointer-events-auto">
-          <canvas
-            ref={miniCanvasRef}
-            width={168}
-            height={118}
-            onClick={handleMiniClick}
-            title="点击沙盘小地图快速移动"
-            className="rounded-lg border-2 border-[#7E572C] cursor-crosshair block"
-          />
-          <div className="grid grid-cols-5 gap-1">
-            {(['jiange', 'village', 'beasts', 'newcity', 'tombs'] as ZoneId[]).map((z) => {
-              const info = ZONE_WARPS[z];
-              const isRecallCd = z === 'jiange' && hud.hero.recallCd > 0;
-              return (
-                <button
-                  key={z}
-                  type="button"
-                  tabIndex={-1}
-                  onClick={(e) => {
-                    e.currentTarget.blur();
-                    onWarp(z);
-                  }}
-                  title={`传送至${info.name} [${info.key}]`}
-                  className="py-1 px-0.5 rounded bg-[#2B1910] border border-[#7E572C] hover:border-[#FFD452] text-[10px] font-black text-[#F8EED8] cursor-pointer leading-tight text-center"
-                >
-                  <div style={{ color: info.color }}>{info.short}</div>
-                  <div className="text-[9px] text-[#BFA582] tabular-nums">
-                    {isRecallCd ? `${hud.hero.recallCd.toFixed(0)}s` : info.key}
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* Bottom-Center: Hero Core Bar + QWER Skills + Dual-Bag [Tab] */}
-        <div className="wood-panel rounded-2xl px-3 py-2.5 pointer-events-auto flex flex-col gap-2 mx-auto max-w-full">
-          {/* Row 1: Hero Avatar + Vitality/Rage + Combat Stats + Quick Consumables */}
-          <div className="flex items-center gap-3 flex-wrap justify-between">
-            <div className="flex items-center gap-2.5">
-              <div className="relative w-12 h-12 rounded-xl overflow-hidden border-2 border-[#FFD452] shrink-0 bg-[#2A170E]">
-                <img
-                  src={heroDef.portraitAsset}
-                  alt={hud.hero.name}
-                  referrerPolicy="no-referrer"
-                  className={`w-full h-full object-cover ${hud.hero.dead ? 'grayscale brightness-50' : ''}`}
-                />
-                <span className="absolute bottom-0 right-0 px-1 bg-[#24160F] text-[10px] font-black text-[#FFD452] tabular-nums">
-                  {hud.hero.level}
-                </span>
-              </div>
-              <div className="min-w-[145px] space-y-1">
-                <div className="flex items-center justify-between text-xs font-black">
-                  <span className="text-[#FFF3D6] whitespace-nowrap">
-                    {hud.hero.name}
-                    {hud.hero.dead && (
-                      <span className="ml-1 text-[#F87171] tabular-nums">
-                        ({Math.ceil(hud.hero.respawnTimer)}s复活)
-                      </span>
-                    )}
-                    {hud.hero.musouTimer > 0 && (
-                      <span className="ml-1 text-[#FDE047]">无双中!</span>
-                    )}
-                  </span>
-                  <span className="text-[11px] text-[#DFC8A2] tabular-nums">
-                    攻{hud.hero.atk} · 甲{hud.hero.armor}
-                  </span>
-                </div>
-                {/* HP Bar */}
-                <div className="relative h-3 rounded-full bg-[#1C100A] border border-[#6E4B28] overflow-hidden">
-                  <div
-                    className="h-full bg-[#22C55E] transition-all duration-100"
-                    style={{
-                      width: `${Math.max(0, Math.min(100, (hud.hero.hp / hud.hero.maxHp) * 100))}%`,
-                    }}
-                  />
-                  <span className="absolute inset-0 flex items-center justify-center text-[9px] font-black text-white tabular-nums drop-shadow">
-                    {hud.hero.hp} / {hud.hero.maxHp}
-                  </span>
-                </div>
-                {/* MP + Musou Rage split row */}
-                <div className="grid grid-cols-2 gap-1.5">
-                  <div className="relative h-2 rounded-full bg-[#1C100A] overflow-hidden">
-                    <div
-                      className="h-full bg-[#3B82F6]"
-                      style={{
-                        width: `${Math.max(0, Math.min(100, (hud.hero.mp / hud.hero.maxMp) * 100))}%`,
-                      }}
-                    />
-                  </div>
-                  <div className="relative h-2 rounded-full bg-[#1C100A] overflow-hidden" title="横扫八荒无双怒气">
-                    <div
-                      className="h-full bg-[#F59E0B]"
-                      style={{ width: `${hud.hero.musouTimer > 0 ? 100 : hud.hero.rage}%` }}
-                    />
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            {/* Quick-Trigger Tactical Consumables (works even from sub-bag!) */}
-            <div className="flex items-center gap-1.5">
-              {[
-                { id: 'hp_elixir', key: '1', label: '大还丹', color: '#EF4444' },
-                { id: 'invuln_cloak', key: '2', label: '无敌衣', color: '#FBBF24' },
-                { id: 'kongming_aegis', key: '3', label: '天盾符', color: '#38BDF8' },
-              ].map((q) => {
-                const owned = hasQuickItem(q.id);
-                const cd = hud.hero.consumableCds[q.id] ?? 0;
-                return (
-                  <button
-                    key={q.id}
-                    type="button"
-                    tabIndex={-1}
-                    disabled={!owned || cd > 0}
-                    onClick={(e) => {
-                      e.currentTarget.blur();
-                      onUseQuickConsumable(q.id);
-                    }}
-                    className={`relative px-2 py-1.5 rounded-lg border text-[10px] font-black cursor-pointer whitespace-nowrap ${
-                      owned && cd <= 0
-                        ? 'bg-[#2E1B11] border-[#C89B54] text-[#FFF3D6] hover:border-[#FFD452]'
-                        : 'bg-[#1F120C] border-[#4A311D] text-[#7D664D] cursor-not-allowed'
-                    }`}
-                  >
-                    <span style={{ color: owned ? q.color : '#6B5642' }}>[{q.key}]</span> {q.label}
-                    {cd > 0 && (
-                      <span className="ml-1 text-[#FDE047] tabular-nums">{cd.toFixed(0)}s</span>
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Row 2: QWER Skills + Dual-Bag [Tab] 6-Slot Dock */}
-          <div className="flex items-center gap-3 flex-wrap justify-between">
-            {/* 4 Hero Skills */}
-            <div className="flex items-center gap-1.5">
-              {heroDef.skills.map((sk, idx) => {
-                const cd = hud.hero.skillCooldowns[idx];
-                const disabled = !!sk.isPassive || cd > 0 || hud.hero.mp < sk.manaCost || hud.hero.dead;
-                return (
-                  <button
-                    key={sk.key}
-                    type="button"
-                    tabIndex={-1}
-                    onClick={(e) => {
-                      e.currentTarget.blur();
-                      if (!sk.isPassive) onCastSkill(idx as 0 | 1 | 2 | 3);
-                    }}
-                    title={`${sk.name}：${sk.description}`}
-                    className={`relative min-w-[66px] h-[54px] rounded-xl border-2 flex flex-col items-center justify-center px-1.5 py-1 cursor-pointer transition-transform active:scale-95 ${
-                      sk.isPassive
-                        ? 'bg-[#281B12] border-[#6F5230] text-[#D8C29D]'
-                        : disabled
-                          ? 'bg-[#23140D] border-[#593B20] text-[#8E765A]'
-                          : 'bg-[#3C2214] border-[#FFD452] text-[#FFF7DC] hover:brightness-110 shadow-[0_3px_0_#241208]'
-                    }`}
-                  >
-                    <span
-                      className="text-[10px] font-black leading-none"
-                      style={{ color: sk.color }}
-                    >
-                      {idx === 1 ? '空格' : sk.key}
-                    </span>
-                    <span className="text-[11px] font-black leading-tight mt-0.5 whitespace-nowrap">
-                      {sk.name.slice(0, 4)}
-                    </span>
-                    {!sk.isPassive ? (
-                      <span className="text-[9px] text-[#93C5FD] tabular-nums leading-none mt-0.5">
-                        {cd > 0 ? `${cd.toFixed(1)}s` : `${sk.manaCost}蓝`}
-                      </span>
-                    ) : (
-                      <span className="text-[9px] text-[#A7F3D0] leading-none mt-0.5">被动</span>
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-
-            {/* Dual-Bag [Tab] Swap Panel */}
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                tabIndex={-1}
-                onClick={(e) => {
-                  e.currentTarget.blur();
-                  onSwapBags();
-                }}
-                title="一键切换主战神装包与战术副包 [Tab]"
-                className="px-2 py-1.5 rounded-lg bg-[#2B1910] border-2 border-[#C89B54] hover:border-[#FFD452] text-[10px] font-black text-[#FFD452] flex flex-col items-center justify-center cursor-pointer whitespace-nowrap"
-              >
-                <ArrowLeftRight className="w-3.5 h-3.5 mb-0.5" />
-                <span>{hud.hero.activeBag === 0 ? '主战包' : '战术包'}</span>
-                <span className="text-[9px] text-[#DFC8A2]">[Tab]</span>
-              </button>
-
-              <div className="grid grid-cols-6 gap-1">
-                {activeBagItems.map((itemId, sIdx) => {
-                  const item = itemId ? ITEMS[itemId] : null;
-                  const cd = itemId ? (hud.hero.consumableCds[itemId] ?? 0) : 0;
-                  return (
-                    <button
-                      key={sIdx}
-                      type="button"
-                      tabIndex={-1}
-                      onClick={(e) => {
-                        e.currentTarget.blur();
-                        onClickBagSlot(hud.hero.activeBag, sIdx);
-                      }}
-                      onContextMenu={(e) => {
-                        e.preventDefault();
-                        onMoveBagSlot(hud.hero.activeBag, sIdx);
-                      }}
-                      title={
-                        item
-                          ? `${item.name}：${item.description}（右键移至另一背包）`
-                          : '空装备格'
-                      }
-                      className="relative w-10 h-10 rounded-lg border-2 border-[#6E4B28] bg-[#21130C] flex flex-col items-center justify-center cursor-pointer hover:border-[#FFD452]"
-                    >
-                      {item ? (
-                        <>
-                          <span
-                            className="w-7 h-7 rounded flex items-center justify-center text-xs font-black text-[#1E120B]"
-                            style={{ backgroundColor: item.iconColor }}
-                          >
-                            {item.iconGlyph}
-                          </span>
-                          {cd > 0 && (
-                            <span className="absolute inset-0 bg-black/70 rounded flex items-center justify-center text-[10px] font-black text-[#FDE047] tabular-nums">
-                              {cd.toFixed(0)}
-                            </span>
-                          )}
-                        </>
-                      ) : (
-                        <span className="text-[10px] text-[#5B4028]">{sIdx + 1}</span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          </div>
-        </div>
-
-        {/* Bottom-Right: Gold/Wood + Forge/NPC Buttons + Clash Mandate Cards */}
-        <div className="flex flex-col items-end gap-1.5 pointer-events-auto">
-          {/* Context NPC Prompt + Forge Toggle + Gold/Wood */}
-          <div className="flex items-center gap-1.5">
-            {nearbyNpc && (
-              <button
-                type="button"
-                tabIndex={-1}
-                onClick={(e) => {
-                  e.currentTarget.blur();
-                  onOpenNpc(nearbyNpc.id);
-                }}
-                className="clash-btn-jade px-3 py-1.5 rounded-xl text-xs font-black flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-              >
-                <MessageSquare className="w-3.5 h-3.5" />
-                [G] {nearbyNpc.name}
-              </button>
-            )}
-            <button
-              type="button"
-              tabIndex={-1}
-              onClick={(e) => {
-                e.currentTarget.blur();
-                onToggleForge();
-              }}
-              className={`px-3 py-1.5 rounded-xl text-xs font-black flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
-                forgeOpen ? 'clash-btn-crimson' : 'clash-btn-gold'
-              }`}
-            >
-              <Hammer className="w-3.5 h-3.5" />
-              [F] 铸造军需
+    <div className="battle-map">
+      <canvas data-guard-click ref={miniCanvasRef} width={400} height={300} onClick={handleMiniClick}
+        title="点击沙盘小地图快速移动" className="w-full rounded-lg cursor-crosshair" />
+      <p className="text-sm text-center"><span className="text-yellow-300">金色是你</span> · <span className="text-cyan-300">蓝色是队友</span> · 暂停查看战报</p>
+      <div className="grid grid-cols-5 gap-1">
+        {zones.map(zone => {
+          const info = ZONE_WARPS[zone];
+          const recall = zone === 'jiange' && hud.hero.recallCd > 0;
+          return (
+            <button key={zone} type="button" data-guard-click onClick={() => onWarp(zone)}
+              aria-label={`传送至${info.name} [${info.key}]`}>
+              <strong>{info.short}</strong>
+              <span>{recall ? Math.ceil(hud.hero.recallCd) + 's' : info.key}</span>
             </button>
-          </div>
-
-          <div className="wood-panel rounded-xl p-2 flex flex-col gap-1.5">
-            {/* Gold & Wood + Elixir Pearls */}
-            <div className="flex items-center justify-between gap-3 px-1 text-xs font-black tabular-nums">
-              <span className="text-[#FDE047]">金 {hud.gold}</span>
-              <span className="text-[#6EE7B7]">木 {hud.wood}</span>
-              <span className="text-[#38BDF8] flex items-center gap-0.5">
-                <Flame className="w-3.5 h-3.5 text-[#38BDF8]" />
-                军令 {Math.floor(hud.elixir)}/{hud.maxElixir}
-              </span>
-            </div>
-
-            {/* Elixir Progress Bar */}
-            <div className="h-2 rounded-full bg-[#1C100A] border border-[#6E4B28] overflow-hidden">
-              <div
-                className="h-full bg-[#0EA5E9] transition-all duration-100"
-                style={{ width: `${(hud.elixir / hud.maxElixir) * 100}%` }}
-              />
-            </div>
-
-            {/* 3 Clash-Style Tactile Mandate Cards [Z] [X] [C] */}
-            <div className="grid grid-cols-3 gap-1.5">
-              {hud.mandateHand.map((cardId, idx) => {
-                const card = MANDATE_CARDS[cardId];
-                const cd = hud.mandateCds[cardId] ?? 0;
-                const ready = hud.elixir >= card.cost && cd <= 0;
-                const hotkey = idx === 0 ? 'Z' : idx === 1 ? 'X' : 'C';
-                return (
-                  <button
-                    key={`${cardId}_${idx}`}
-                    type="button"
-                    tabIndex={-1}
-                    onClick={(e) => {
-                      e.currentTarget.blur();
-                      onCastMandate(idx as 0 | 1 | 2);
-                    }}
-                    title={`${card.name}（消耗 ${card.cost} 军令）：${card.shortEffect}`}
-                    className={`relative w-[86px] rounded-xl p-1.5 border-2 text-center transition-transform cursor-pointer ${
-                      ready
-                        ? 'bg-[#3C2214] border-[#FFD452] hover:-translate-y-1 shadow-[0_4px_0_#241208]'
-                        : 'bg-[#22130C] border-[#593B20] opacity-65 cursor-not-allowed'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between text-[10px] font-black leading-none">
-                      <span className="text-[#E6D5B8]">[{hotkey}]</span>
-                      <span
-                        className="px-1.5 py-0.5 rounded text-[#091826] tabular-nums"
-                        style={{ backgroundColor: ready ? '#38BDF8' : '#64748B' }}
-                      >
-                        {card.cost}
-                      </span>
-                    </div>
-                    <div
-                      className="text-[11px] font-black mt-1 leading-tight whitespace-nowrap"
-                      style={{ color: card.color }}
-                    >
-                      {card.name}
-                    </div>
-                    <div className="text-[9px] text-[#DFC8A2] mt-0.5 whitespace-nowrap">
-                      {cd > 0
-                        ? `冷却 ${cd.toFixed(0)}s`
-                        : card.id === 'xuanwu_taunt'
-                          ? '召唤嘲讽石灵'
-                          : card.id === 'fire_barrels'
-                            ? '范围烈焰灼烧'
-                            : card.id === 'wooden_ox'
-                              ? '修城回血增金'
-                              : card.id === 'swift_march'
-                                ? '全速攻速狂飙'
-                                : '天雷破魔眩晕'}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        </div>
+          );
+        })}
       </div>
+      <p>点地图行走，点地名传送。白框是当前视野。</p>
+      <strong>剑阁战报 · 斩敌 {hud.kills} · 连斩 {hud.comboCount}</strong>
+      <OpeningReport hud={hud} />
+      <p>孔明 {hud.kongming.hp}/{hud.kongming.maxHp} · 盾 {hud.kongming.shield} · 甲 {hud.kongming.armor}</p>
+      <p>{hud.quests.turtleEyeDone ? '✓ 黑市已开眼' : '杀白虎与玄武，找村长开眼'}</p>
+      <p>{hud.quests.newCityOpened
+        ? `✓ 孟达新城 Lv.${hud.quests.newCityLevel} 进贡中`
+        : hud.quests.letter === 'carried' ? '已获密信，去新城交给孟达' : '第 8 波击败雅丹，交信给孟达'}</p>
+      <p>{hud.hero.hasExclusive ? '✓ 已铸就英雄专属神器' : '打心魔镜像，铸 18 级专属神器'}</p>
+      {hud.banners.map(b => <p key={b.id} className="text-amber-200">{b.title} · {b.subtitle}</p>)}
     </div>
   );
-};
+}
+
+function BattleBag(props: GameHudProps) {
+  const { hud, onSwapBags, onClickBagSlot, onMoveBagSlot, notices } = props;
+  const { hero } = hud;
+  const [moving, setMoving] = React.useState(false);
+  const bag = hero.activeBag;
+  return (
+    <div className="battle-bag">
+      <HeroVitals hero={hero} />
+      <p>战斗时按 Tab 切包，背包内点切换。</p>
+      <p>生命 {hero.hp}/{hero.maxHp} · 法力 {hero.mp}/{hero.maxMp} · 怒气 {Math.floor(hero.rage)}%</p>
+      <p>攻击 {hero.atk} · 护甲 {hero.armor} · 经验 {hero.xp}/{hero.xpToNext}</p>
+      <QuickItems {...props} />
+      {Object.entries(notices).filter(([target]) => target.startsWith('item-')).map(([id, text]) => (
+        <div key={id} role="status" className="text-amber-200">{text}</div>
+      ))}
+      <div className="grid grid-cols-2 gap-2">
+        <button type="button" onClick={() => { setMoving(false); onSwapBags(); }}>
+          <ArrowLeftRight />{bag === 0 ? '主战包' : '战术包'} · 切换
+        </button>
+        <button type="button" aria-pressed={moving} onClick={() => setMoving(!moving)}>
+          {moving ? '取消移包' : '移至另一包'}
+        </button>
+      </div>
+      <div className="grid grid-cols-3 gap-2">
+        {hero.bags[bag].map((itemId, idx) => {
+          const item = itemId ? ITEMS[itemId] : null;
+          const cd = itemId ? hero.consumableCds[itemId] ?? 0 : 0;
+          return (
+            <button key={idx} type="button" disabled={!item} title={item?.description ?? '空装备格'}
+              onClick={() => {
+                if (moving) {
+                  onMoveBagSlot(bag, idx);
+                  setMoving(false);
+                } else onClickBagSlot(bag, idx);
+              }}
+              onContextMenu={e => { e.preventDefault(); onMoveBagSlot(bag, idx); setMoving(false); }}>
+              {item ? (
+                <>
+                  <span className="item-seal" style={{ backgroundColor: item.iconColor }}>{item.iconGlyph}</span>
+                  {item.shortName || item.name}{cd > 0 && ' ' + Math.ceil(cd) + 's'}
+                </>
+              ) : idx + 1}
+            </button>
+          );
+        })}
+      </div>
+      <p>点击用药，右键移包。普通词条仅当前包生效，快捷药和镜塔光环跨包，兽灵保留。</p>
+      {HERO_DEFINITIONS[hero.id].skills.map((skill, idx) => (
+        <p key={skill.key}><strong>{SKILL_KEYS[skill.key]} · {skill.name}</strong>　{skillDescription(hud.hero.id, hud.difficulty, idx)}</p>
+      ))}
+    </div>
+  );
+}
+
+export function useBattleViewport(wave: number) {
+  const [size, setSize] = React.useState(() => ({ width: window.innerWidth, height: window.innerHeight }));
+  React.useLayoutEffect(() => {
+    function resize() {
+      setSize({ width: window.innerWidth, height: window.innerHeight });
+    }
+    window.addEventListener('resize', resize);
+    return () => window.removeEventListener('resize', resize);
+  }, []);
+  const view = getViewport(size.width, size.height, wave);
+  return {
+    'data-layout': view.layout,
+    style: {
+      '--wing': view.x + 'px',
+      '--top': view.commandHeight + 'px',
+      '--bottom': view.dockHeight + 'px',
+      '--briefing': view.briefingHeight + 'px',
+      '--reserve': RESERVE_HEIGHT + 'px',
+    } as React.CSSProperties,
+  };
+}
+
+export function GameHud(props: GameHudProps) {
+  const { drawer, onDrawerChange } = props;
+  const drawerTitle = drawer === 'map' ? '地图与任务' : '背包与道具';
+  return (
+    <div className="battle-hud" {...useBattleViewport(props.hud.wave)}>
+      <div inert={!!drawer} onMouseDownCapture={e => {
+        // Mouse presses and touch compatibility clicks must not cancel held controls.
+        if (e.button !== 0 || !(e.target as Element).closest('button')) return;
+        e.preventDefault();
+        if (document.activeElement instanceof HTMLButtonElement) document.activeElement.blur();
+      }}>
+        <CommandBar {...props} />
+        <TacticalBriefing {...props} />
+        <CommandDock {...props} />
+        <MandateReserve {...props} />
+      </div>
+      {drawer && (
+        <div className="battle-scrim">
+          <section className="battle-drawer battle-ink" data-drawer={drawer} role="dialog" aria-modal="true" aria-label={drawerTitle}>
+            <div className="flex items-center justify-between">
+              <h2 className="text-xl text-amber-200 font-display">{drawerTitle} · 已暂停</h2>
+              <button type="button" autoFocus data-guard-click aria-label={'关闭' + drawerTitle} onClick={() => onDrawerChange(null)}>
+                <X />
+              </button>
+            </div>
+            {drawer === 'map' ? <BattleMap {...props} /> : <BattleBag {...props} />}
+          </section>
+        </div>
+      )}
+    </div>
+  );
+}

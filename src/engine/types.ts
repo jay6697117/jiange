@@ -1,3 +1,5 @@
+import type { OpeningChoice, OpeningFeedback, OpeningOrder } from './opening';
+
 export type GameScreenState = 'title' | 'hero_select' | 'playing' | 'paused' | 'gameover';
 
 export type DifficultyId = 'casual' | 'standard' | 'hell';
@@ -148,6 +150,8 @@ export interface WaveDefinition {
   count: number;
   creepHp: number;
   creepAtk: number;
+  hellCreeps?: { hp?: number; atk: number };
+  standardCreeps?: { hp?: number; atk: number };
   creepArmor: number;
   creepSpeed: number;
   assassinCount: number;
@@ -225,9 +229,20 @@ export interface TowerEntity {
   kind: 'arrow' | 'bagua';
 }
 
+export interface Teammate {
+  heroId: HeroId;
+  role: 'guard' | 'vanguard' | 'support';
+  respawnTimer: number;
+  kills: number;
+  damage: number;
+  skillCd: number;
+  status: string;
+}
+
 export interface AllySummon {
   id: string;
-  kind: 'illusion' | 'xuanwu_card' | 'qilin_summon';
+  kind: 'illusion' | 'xuanwu_card' | 'qilin_summon' | 'teammate';
+  teammate?: Teammate;
   name: string;
   x: number;
   y: number;
@@ -253,7 +268,20 @@ export interface AllySummon {
   attackAnim: number;
 }
 
+export interface BossCast {
+  stage: 1 | 2 | 3;
+  gap: number;
+  poisonElapsed: number;
+  targetId?: string;
+  baseDamage: number;
+  heroDamage?: number;
+  kongmingDamage: number;
+  reflection: number;
+  allyDamage: number;
+}
+
 export interface EnemyEntity {
+  spawnedAt?: number;
   id: string;
   templateId: string;
   name: string;
@@ -290,12 +318,18 @@ export interface EnemyEntity {
   walkPhase: number;
   hitFlash: number;
   attackAnim: number;
+  impactPose?: ImpactPose;
   slowTimer: number;
   burnTimer: number;
   burnDps: number;
   silenceTimer: number;
   stunTimer: number;
   tauntTargetId?: string;
+  mysticHealing?: {
+    received: number;
+    cap: number | null;
+    firstLink: { sourceId: string; x: number; y: number; expiresAt: number };
+  };
   // Telegraphing for heavy / boss attacks
   skillTimer: number;
   skillInterval: number;
@@ -305,7 +339,13 @@ export interface EnemyEntity {
   telegraphX: number;
   telegraphY: number;
   telegraphRadius: number;
-  telegraphKind?: 'circle' | 'line' | 'cone';
+  telegraphKind?: 'circle' | 'line' | 'capsule' | 'ring';
+  telegraphStart?: { x: number; y: number };
+  telegraphInnerRadius?: number;
+  telegraphReaction?: number;
+  telegraphNumber?: number;
+  castId?: number;
+  bossCast?: BossCast;
   phase2Triggered?: boolean;
   // KO animation
   dying: boolean;
@@ -314,9 +354,69 @@ export interface EnemyEntity {
   homeY: number;
 }
 
+export type DamageImpact = 'normal' | 'heavy' | 'critical';
+
+export interface DamageSource {
+  kind: 'hero' | 'tower' | 'ongoing' | 'reflect' | 'ally' | 'teammate' | 'defense' | 'card' | 'item' | 'unattributed';
+  id: string;
+  name: string;
+}
+
+export interface DamageAction {
+  id: number;
+  source: DamageSource;
+  impact: DamageImpact;
+  originX: number;
+  originY: number;
+}
+
+export interface EnemyDamageEvent {
+  id: number;
+  actionId: number;
+  source: DamageSource;
+  targetId: string;
+  targetName: string;
+  x: number;
+  y: number;
+  actualDamage: number;
+  hpBefore: number;
+  hpAfter: number;
+  killed: boolean;
+  impact: DamageImpact;
+  elapsed: number;
+}
+
+export interface ImpactPose {
+  ageMs: number;
+  holdMs: number;
+  startedAtMs: number | null;
+  dx: number;
+  dy: number;
+  time: number;
+  animation: {
+    facing: number;
+    walkPhase: number;
+    attackAnim: number;
+    vx: number;
+    vy: number;
+    squashX?: number;
+    squashY?: number;
+  };
+}
+
+export interface CombatFeedback {
+  clockMs: number;
+  nextActionId: number;
+  nextDamageId: number;
+  lastNormalSoundMs: number;
+  pendingContacts: Map<number, DamageImpact>;
+}
+
 export interface ProjectileEntity {
   id: string;
   fromPlayer: boolean;
+  source?: EnemyDamageSource;
+  damageAction?: DamageAction;
   x: number;
   y: number;
   vx: number;
@@ -341,6 +441,7 @@ export interface GroundHazard {
   id: string;
   fromPlayer: boolean;
   kind: 'fire_oil' | 'bagua_field' | 'poison_pool' | 'thunder_strike' | 'slash_ring';
+  damageAction?: DamageAction;
   x: number;
   y: number;
   radius: number;
@@ -366,6 +467,7 @@ export interface Particle {
   maxLife: number;
   gravity: number;
   shape: 'circle' | 'spark' | 'ring' | 'slash';
+  dangerImpact?: { skillType?: string; zone: import('./telegraph').DangerZone };
   angle: number;
 }
 
@@ -432,13 +534,16 @@ export interface HeroEntity {
   skillCooldowns: [number, number, number, number];
   attackTimer: number;
   attackAnim: number;
+  impactPose?: ImpactPose;
   walkPhase: number;
   squashX: number;
   squashY: number;
   hitFlash: number;
   invulnTimer: number;
+  silenceTimer?: number;
   hasteTimer: number;
   whirlwindTimer: number;
+  whirlwindAction?: DamageAction;
   rage: number; // 0..100 for 横扫八荒无双槽
   musouTimer: number;
   dead: boolean;
@@ -466,6 +571,7 @@ export interface KongmingEntity {
   hp: number;
   maxHp: number;
   shield: number;
+  qilinGuard: { remaining: number; expiresAt: number } | null;
   armor: number;
   level: number;
   fortifyLevel: number;
@@ -475,6 +581,21 @@ export interface KongmingEntity {
   reflectPct: number;
   guanluBlessed: boolean;
   hurtAlertTimer: number;
+}
+
+export interface EnemyDamageSource {
+  id: string;
+  name: string;
+}
+
+export interface KongmingDamageTotal {
+  source: EnemyDamageSource | null;
+  hpDamage: number;
+  shieldDamage: number;
+}
+
+export interface KongmingDamageEvent extends KongmingDamageTotal {
+  elapsed: number;
 }
 
 export interface QuestProgress {
@@ -488,7 +609,9 @@ export interface QuestProgress {
   zhuqueSlain: boolean;
   qilinSlain: boolean;
   turtleEyeDone: boolean; // unlocks Black Market
-  yadanLetterObtained: boolean;
+  letter: 'missing' | 'carried' | 'delivered';
+  quizOrder: number[];
+  quizBandsAnswered: number[];
   newCityOpened: boolean;
   newCityLevel: number;
   guanluFourBeastsDone: boolean;
@@ -497,6 +620,7 @@ export interface QuestProgress {
   feiSlain: boolean;
   baSlain: boolean;
   waveSkipUsed: boolean;
+  pendingSkip: number | null;
 }
 
 export interface BannerEvent {
@@ -510,14 +634,19 @@ export interface BannerEvent {
 export interface SoundEvent {
   type:
     | 'swing'
-    | 'hit'
-    | 'crit'
+    | 'death'
+    | 'contact'
+    | 'contact_heavy'
+    | 'warning'
+    | 'danger_impact'
     | 'skill'
     | 'ultimate'
     | 'forge'
     | 'card'
     | 'gold'
     | 'alarm'
+    | 'warning'
+    | 'danger_impact'
     | 'boss'
     | 'heal'
     | 'bag_swap'
@@ -525,6 +654,7 @@ export interface SoundEvent {
     | 'defeat'
     | 'level_up';
   weight?: number;
+  actionId?: number;
 }
 
 export interface RunSummarySnapshot {
@@ -538,6 +668,7 @@ export interface RunSummarySnapshot {
   bossesSlain: number;
   elapsedSeconds: number;
   kongmingHpPct: number;
+  kongmingTopDamageSource: KongmingDamageTotal | null;
   score: number;
   artifactsForged: number;
   beastsTamed: number;
@@ -548,13 +679,24 @@ export interface InputState {
   down: boolean;
   left: boolean;
   right: boolean;
+  direction?: { x: number; y: number };
   mouseWorldX: number;
   mouseWorldY: number;
+}
+
+export interface ThunderInterrupt {
+  castId: number;
+  enemyId: string;
+  targetName: string;
+  actionId: number;
+  killed: boolean;
+  elapsed: number;
 }
 
 export interface GameState {
   seed: number;
   rngState: number;
+  effects: { rngState: number };
   difficulty: DifficultyId;
   elapsed: number;
   timeScale: 1 | 1.5 | 2;
@@ -566,6 +708,8 @@ export interface GameState {
   totalWaves: number;
   waveState: 'countdown' | 'spawning' | 'fighting' | 'cleared';
   waveTimer: number;
+  opening: OpeningOrder | null;
+  openingFeedback: OpeningFeedback | null;
   spawnQueue: { delay: number; kind: string; isStealth?: boolean; isBoss?: boolean }[];
   gold: number;
   wood: number;
@@ -573,21 +717,29 @@ export interface GameState {
   maxElixir: number;
   mandateDeck: MandateCardId[];
   mandateHand: [MandateCardId, MandateCardId, MandateCardId];
+  mandateVersion: number;
+  mandateChoice: 0 | 1;
   mandateCds: Record<MandateCardId, number>;
   mandateLevel: number;
+  nextCastId: number;
+  thunderInterrupts: ThunderInterrupt[];
   kills: number;
   bossesSlain: number;
   artifactsForged: number;
+  forgedItemIds: string[];
   comboCount: number;
   comboTimer: number;
   hero: HeroEntity;
   kongming: KongmingEntity;
+  kongmingDamageHistory: KongmingDamageEvent[];
   towers: TowerEntity[];
   allies: AllySummon[];
   enemies: EnemyEntity[];
   projectiles: ProjectileEntity[];
   hazards: GroundHazard[];
   npcs: NpcEntity[];
+  npcSession: { id: number; npcId: NpcEntity['id']; x: number; y: number } | null;
+  nextNpcSessionId: number;
   wildRespawns: Record<string, number>;
   quests: QuestProgress;
   banners: BannerEvent[];
@@ -600,16 +752,28 @@ export interface GameState {
   floatingTexts: FloatingText[];
   floatingTextCursor: number;
   soundQueue: SoundEvent[];
+  lastTelegraphHits: {
+    sourceId: string; castId?: number; stage: number; targetId: string;
+    hpDamage: number; shieldDamage: number; elapsed: number;
+  }[];
+  combatFeedback: CombatFeedback;
+  enemyDamageEvents: EnemyDamageEvent[];
   outcome: 'playing' | 'victory' | 'defeat';
   summary: RunSummarySnapshot | null;
 }
 
 export interface HudSnapshot {
+  difficulty: DifficultyId;
   wave: number;
   totalWaves: number;
   waveName: string;
   waveState: GameState['waveState'];
   waveTimer: number;
+  openingAvailable: boolean;
+  openingTowerReady: boolean;
+  openingChoice: OpeningChoice | null;
+  openingTowerKills: number;
+  openingFeedback: OpeningFeedback | null;
   timeScale: 1 | 1.5 | 2;
   elapsed: number;
   gold: number;
@@ -617,6 +781,8 @@ export interface HudSnapshot {
   elixir: number;
   maxElixir: number;
   mandateHand: [MandateCardId, MandateCardId, MandateCardId];
+  mandateVersion: number;
+  mandateChoice: 0 | 1;
   mandateCds: Record<MandateCardId, number>;
   mandateLevel: number;
   kills: number;
@@ -654,6 +820,7 @@ export interface HudSnapshot {
     rage: number;
     musouTimer: number;
     invulnTimer: number;
+    silenceTimer: number;
     dead: boolean;
     respawnTimer: number;
     skillCooldowns: [number, number, number, number];
@@ -670,7 +837,7 @@ export interface HudSnapshot {
   };
   towers: { id: string; name: string; level: number; maxLevel: number; hp: number; maxHp: number }[];
   quests: QuestProgress;
-  activeBoss: { name: string; title: string; hp: number; maxHp: number; magicImmune: boolean } | null;
+  activeBoss: { name: string; title: string; hp: number; maxHp: number; magicImmune: boolean; stage: number; betweenStages: boolean } | null;
   banners: BannerEvent[];
   nearbyNpcId: NpcEntity['id'] | null;
   outcome: GameState['outcome'];

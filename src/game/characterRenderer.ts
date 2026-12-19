@@ -1,3 +1,6 @@
+import { activeTeammate } from './partyLabels';
+import { IMPACT_RECOVERY_MS } from '../engine/combatFeedback';
+import { currentVillageQuestion } from '../engine/simulation';
 import { HERO_DEFINITIONS } from '../engine/data';
 import {
   AllySummon,
@@ -5,11 +8,21 @@ import {
   EnemyEntity,
   GameState,
   HeroEntity,
+  HeroId,
+  ImpactPose,
   NpcEntity,
   TowerEntity,
 } from '../engine/types';
 
 const INK = '#24140D';
+
+type WarriorPose = Pick<HeroEntity, 'vx' | 'vy' | 'walkPhase' | 'facing' | 'attackAnim' | 'hitFlash'> &
+  Partial<Pick<HeroEntity, 'impactPose' | 'squashX' | 'squashY' | 'invulnTimer'>>;
+
+function recoilScale(pose: ImpactPose): number {
+  const recovery = Math.max(0, pose.ageMs - pose.holdMs) / IMPACT_RECOVERY_MS;
+  return Math.max(0, 1 - recovery) ** 2;
+}
 
 export class CharacterRenderer {
   /**
@@ -659,9 +672,9 @@ export class CharacterRenderer {
     // Floating Golden Quest Exclamation Mark!
     const hasQuest =
       (npc.id === 'village_chief' &&
-        (state.quests.quizAnswered < state.quests.quizMax ||
+        (currentVillageQuestion(state) !== null ||
           (!state.quests.turtleEyeDone && state.quests.baihuSlain && state.quests.xuanwuSlain))) ||
-      (npc.id === 'mengda' && !state.quests.newCityOpened && state.quests.yadanLetterObtained) ||
+      (npc.id === 'mengda' && !state.quests.newCityOpened && state.quests.letter === 'carried') ||
       (npc.id === 'guanlu' &&
         ((!state.quests.guanluFourBeastsDone && state.hero.derived.hasFourBeastsSet) ||
           (!state.quests.guanluDemonGodDone && state.hero.derived.hasDemonGodSet)));
@@ -879,14 +892,7 @@ export class CharacterRenderer {
   /**
    * 5 Playable Heroes — Articulated Stepping Boots, Physics Cape, Volumetric Layered Armor, Plumed Crowns & Dynamic Weapons!
    */
-  drawHero(ctx: CanvasRenderingContext2D, h: HeroEntity, time: number): void {
-    const def = HERO_DEFINITIONS[h.id];
-    const moving = Math.hypot(h.vx, h.vy) > 12;
-    const stepL = moving ? Math.sin(h.walkPhase) * 7 : 0;
-    const stepR = moving ? -Math.sin(h.walkPhase) * 7 : 0;
-    const walkBob = moving ? Math.abs(Math.sin(h.walkPhase)) * 5.5 : Math.sin(time * 3.5) * 1.6;
-    const tilt = moving ? Math.max(-0.1, Math.min(0.1, h.vx / 1800)) : 0;
-
+  drawHero(ctx: CanvasRenderingContext2D, h: HeroEntity, time: number, inParty = false): void {
     ctx.save();
     ctx.translate(h.x, h.y);
 
@@ -931,13 +937,31 @@ export class CharacterRenderer {
       ctx.restore();
     }
 
+    this.drawWarrior(ctx, h, h.id, time);
+    if (!inParty) this.drawUnitHpBar(ctx, 0, -72, 70, h.hp / h.derived.maxHp, '#22C55E', `${h.name} Lv.${h.level}`);
+    ctx.restore();
+  }
+
+  private drawWarrior(ctx: CanvasRenderingContext2D, h: WarriorPose, id: HeroId, time: number): void {
+    const pose = h.impactPose;
+    const held = pose && pose.ageMs < pose.holdMs;
+    const poseTime = held ? pose.time : time;
+    const animation = held ? pose.animation : h;
+    const { facing, walkPhase, attackAnim, vx, vy } = animation;
+    const def = HERO_DEFINITIONS[id];
+    const moving = Math.hypot(vx, vy) > 12;
+    const stepL = moving ? Math.sin(walkPhase) * 7 : 0;
+    const stepR = moving ? -Math.sin(walkPhase) * 7 : 0;
+    const walkBob = moving ? Math.abs(Math.sin(walkPhase)) * 5.5 : Math.sin(poseTime * 3.5) * 1.6;
+    const tilt = moving ? Math.max(-0.1, Math.min(0.1, vx / 1800)) : 0;
+
     // Kinetic footstep dust puffs when sprinting across the battlefield
     if (moving) {
-      const dirX = -Math.cos(h.facing);
-      const dirY = -Math.sin(h.facing);
+      const dirX = -Math.cos(facing);
+      const dirY = -Math.sin(facing);
       ctx.save();
       for (let d = 0; d < 2; d++) {
-        const p = ((h.walkPhase * 0.45) + d * 0.5) % 1;
+        const p = ((walkPhase * 0.45) + d * 0.5) % 1;
         const dx = dirX * (12 + p * 20) + (d === 0 ? -5 : 5);
         const dy = 14 + dirY * (8 + p * 12) - p * 4;
         ctx.fillStyle = `rgba(235, 220, 185, ${((1 - p) * 0.42).toFixed(2)})`;
@@ -955,14 +979,18 @@ export class CharacterRenderer {
     ctx.fill();
 
     ctx.save();
-    ctx.scale(h.squashX, h.squashY);
+    if (pose) {
+      const recoil = recoilScale(pose);
+      ctx.translate(pose.dx * recoil, pose.dy * recoil);
+    }
+    ctx.scale(animation.squashX ?? h.squashX ?? 1, animation.squashY ?? h.squashY ?? 1);
     ctx.rotate(tilt);
 
     // 4. Multi-Segment Flowing Hero Battle Cape
-    const capeSway = Math.sin(time * 8 + h.walkPhase) * 7 - h.vx * 0.035;
+    const capeSway = Math.sin(poseTime * 8 + walkPhase) * 7 - vx * 0.035;
     const capeGrad = ctx.createLinearGradient(0, -18 - walkBob, capeSway, 18);
-    capeGrad.addColorStop(0, h.id === 'zhaoyun' ? '#E0F2FE' : def.colorPrimary);
-    capeGrad.addColorStop(1, h.id === 'zhaoyun' ? '#38BDF8' : '#5E1310');
+    capeGrad.addColorStop(0, id === 'zhaoyun' ? '#E0F2FE' : def.colorPrimary);
+    capeGrad.addColorStop(1, id === 'zhaoyun' ? '#38BDF8' : '#5E1310');
     ctx.fillStyle = capeGrad;
     ctx.strokeStyle = INK;
     ctx.lineWidth = 2.8;
@@ -1041,10 +1069,10 @@ export class CharacterRenderer {
     }
 
     // 8. Sculpted Hero Face + Hair + Ornate Helmet / Plume Coronet
-    const lookX = Math.cos(h.facing) * 3.2;
+    const lookX = Math.cos(facing) * 3.2;
     this.drawExpressiveFace(ctx, 0, -32 - walkBob, 16, lookX, {
       fierce: true,
-      eyeColor: h.id === 'zhaoyun' ? '#0284C7' : '#24140D',
+      eyeColor: id === 'zhaoyun' ? '#0284C7' : '#24140D',
     });
 
     // Layered Hair Bangs framing forehead
@@ -1081,7 +1109,7 @@ export class CharacterRenderer {
     ctx.stroke();
 
     // Twin Flowing Pheasant-Tail War Plumes!
-    ctx.strokeStyle = h.id === 'zhaoyun' ? '#38BDF8' : def.colorPrimary;
+    ctx.strokeStyle = id === 'zhaoyun' ? '#38BDF8' : def.colorPrimary;
     ctx.lineWidth = 4.5;
     ctx.lineCap = 'round';
     ctx.beginPath();
@@ -1096,17 +1124,17 @@ export class CharacterRenderer {
     ctx.translate(0, -10 - walkBob);
     // 3-phase attack swing (quick pullback -> sweeping strike -> settle)
     const swingAngle =
-      h.attackAnim > 0
-        ? Math.sin(h.attackAnim * Math.PI) * 1.9 - (1 - h.attackAnim) * 0.65
-        : Math.sin(time * 3.5) * 0.08;
-    ctx.rotate(h.facing + swingAngle - 0.55);
+      attackAnim > 0
+        ? Math.sin(attackAnim * Math.PI) * 1.9 - (1 - attackAnim) * 0.65
+        : Math.sin(poseTime * 3.5) * 0.08;
+    ctx.rotate(facing + swingAngle - 0.55);
 
     // Live weapon motion smear arc during active attack!
-    if (h.attackAnim > 0.22) {
+    if (attackAnim > 0.22) {
       ctx.save();
       ctx.globalCompositeOperation = 'lighter';
-      ctx.globalAlpha = h.attackAnim * 0.75;
-      ctx.fillStyle = h.id === 'zhaoyun' ? '#38BDF8' : def.colorSecondary;
+      ctx.globalAlpha = attackAnim * 0.75;
+      ctx.fillStyle = id === 'zhaoyun' ? '#38BDF8' : def.colorSecondary;
       ctx.beginPath();
       ctx.arc(0, 0, 62, -1.1, 0.2);
       ctx.arc(0, 0, 38, 0.2, -1.1, true);
@@ -1232,7 +1260,7 @@ export class CharacterRenderer {
     ctx.restore();
 
     // Invulnerability Golden Aegis Sphere
-    if (h.invulnTimer > 0) {
+    if (h.invulnTimer && h.invulnTimer > 0) {
       ctx.save();
       ctx.globalCompositeOperation = 'lighter';
       ctx.fillStyle = 'rgba(253, 224, 71, 0.22)';
@@ -1246,9 +1274,6 @@ export class CharacterRenderer {
     }
 
     ctx.restore(); // end squash/tilt
-
-    this.drawUnitHpBar(ctx, 0, -72, 70, h.hp / h.derived.maxHp, '#22C55E', `${h.name} Lv.${h.level}`);
-    ctx.restore();
   }
 
   private drawOrbitingSpirits(ctx: CanvasRenderingContext2D, spirits: BeastSpiritId[], time: number): void {
@@ -1302,6 +1327,39 @@ export class CharacterRenderer {
    * Allied Summons (Xuanwu Guardian Tortoise & Hero Shadow Clones / Qilin)
    */
   drawAlly(ctx: CanvasRenderingContext2D, a: AllySummon, time: number): void {
+    if (a.kind === 'teammate') {
+      if (!activeTeammate(a)) return;
+      ctx.save();
+      ctx.translate(a.x, a.y);
+      ctx.scale(.85, .85);
+      ctx.save();
+      ctx.translate(0, 13);
+      ctx.scale(1, .58);
+      ctx.rotate(a.facing);
+      ctx.beginPath();
+      ctx.arc(0, 0, 33, .32, Math.PI * 2 - .32);
+      ctx.lineWidth = 5;
+      ctx.strokeStyle = '#103348';
+      ctx.stroke();
+      ctx.lineWidth = 2.6;
+      ctx.strokeStyle = '#82E9FF';
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(46, 0);
+      ctx.lineTo(30, 10);
+      ctx.lineTo(34, 0);
+      ctx.lineTo(30, -10);
+      ctx.closePath();
+      ctx.fillStyle = a.attackAnim > .2 ? '#FFDA78' : '#82E9FF';
+      ctx.fill();
+      ctx.strokeStyle = '#103348';
+      ctx.stroke();
+      ctx.restore();
+      this.drawWarrior(ctx, a, a.teammate.heroId, time);
+      ctx.restore();
+      return;
+    }
+
     const bob = Math.abs(Math.sin(a.walkPhase)) * 4;
     ctx.save();
     ctx.translate(a.x, a.y);
@@ -1351,7 +1409,11 @@ export class CharacterRenderer {
   /**
    * Enemies, Cavalry Horses, Epic Bosses & Five Mythic Divine Beasts
    */
-  drawEnemy(ctx: CanvasRenderingContext2D, e: EnemyEntity, time: number): void {
+  drawEnemy(ctx: CanvasRenderingContext2D, e: EnemyEntity, time: number, scale = 1): void {
+    const pose = e.impactPose;
+    const held = pose && pose.ageMs < pose.holdMs;
+    if (held) e = { ...e, ...pose.animation, hitFlash: Math.max(e.hitFlash, 0.01) };
+    const poseTime = held ? pose.time : time;
     ctx.save();
     ctx.translate(e.x, e.y);
 
@@ -1397,27 +1459,34 @@ export class CharacterRenderer {
       ctx.stroke();
     }
 
+    ctx.save();
+    if (pose) {
+      const recoil = recoilScale(pose);
+      ctx.translate(pose.dx * recoil, pose.dy * recoil);
+    }
     ctx.strokeStyle = INK;
     ctx.lineWidth = e.isBoss ? 3.4 : 2.8;
 
     const fill = e.hitFlash > 0 ? '#FFFFFF' : e.color;
     if (e.spiritId === 'baihu' || e.templateId === 'wild_tiger') {
-      this.drawTigerBeast(ctx, r, bob, time, fill, e.accentColor);
+      this.drawTigerBeast(ctx, r, bob, poseTime, fill, e.accentColor);
     } else if (e.spiritId === 'xuanwu') {
-      this.drawTortoiseBeast(ctx, r, bob, time, fill, e.accentColor);
+      this.drawTortoiseBeast(ctx, r, bob, poseTime, fill, e.accentColor);
     } else if (e.spiritId === 'qinglong') {
-      this.drawDragonBeast(ctx, r, bob, time, fill, e.accentColor);
+      this.drawDragonBeast(ctx, r, bob, poseTime, fill, e.accentColor);
     } else if (e.spiritId === 'zhuque') {
-      this.drawPhoenixBeast(ctx, r, bob, time, fill, e.accentColor);
+      this.drawPhoenixBeast(ctx, r, bob, poseTime, fill, e.accentColor);
     } else if (e.spiritId === 'qilin') {
-      this.drawQilinBeast(ctx, r, bob, time, fill, e.accentColor);
+      this.drawQilinBeast(ctx, r, bob, poseTime, fill, e.accentColor);
     } else if (e.templateId === 'wild_boar') {
       this.drawWildBoar(ctx, r, bob, fill);
     } else if (e.policy === 'cavalry_charger' && !e.isBoss) {
-      this.drawMountedCavalry(ctx, e, r, bob, time);
+      this.drawMountedCavalry(ctx, e, r, bob, poseTime);
     } else {
-      this.drawWeiWarrior(ctx, e, r, bob, time);
+      this.drawWeiWarrior(ctx, e, r, bob, poseTime);
     }
+
+    ctx.restore();
 
     // Status badges & HP bar
     if (!e.dying) {
@@ -1440,16 +1509,33 @@ export class CharacterRenderer {
         ctx.fillText('沉默', 0, -r * 1.85);
       }
 
-      if (e.isBoss || e.hp < e.maxHp || e.isWild) {
+      const healing = e.mysticHealing;
+      const healingExhausted = healing !== undefined && healing.cap !== null && healing.received >= healing.cap;
+      const barY = -r * 1.65 - (e.isBoss ? 22 : 10);
+      const barWidth = e.isBoss ? 86 : 46;
+      if (e.isBoss || e.hp < e.maxHp || e.isWild || healingExhausted) {
         this.drawUnitHpBar(
           ctx,
           0,
-          -r * 1.65 - (e.isBoss ? 22 : 10),
-          e.isBoss ? 86 : 46,
+          barY,
+          barWidth,
           e.hp / e.maxHp,
           e.isWild ? '#F59E0B' : '#EF4444',
           e.isBoss || e.isWild ? e.name : undefined,
         );
+      }
+      if (healingExhausted) {
+        const x = barWidth / 2 + 4 / scale;
+        ctx.globalAlpha = 1;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.font = `800 ${12 / scale}px "Noto Sans SC", sans-serif`;
+        ctx.lineWidth = 3 / scale;
+        ctx.lineJoin = 'round';
+        ctx.strokeStyle = INK;
+        ctx.fillStyle = '#D1FAE5';
+        ctx.strokeText('疗尽', x, barY + 4);
+        ctx.fillText('疗尽', x, barY + 4);
       }
     }
 

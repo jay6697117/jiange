@@ -1,5 +1,7 @@
 import {
   DamageType,
+  EnemyEntity,
+  TowerEntity,
   DerivedHeroStats,
   HeroDefinition,
   HeroEntity,
@@ -19,6 +21,10 @@ export function clamp(val: number, min: number, max: number): number {
   return val < min ? min : val > max ? max : val;
 }
 
+export function canTargetTower(e: EnemyEntity, t: TowerEntity): boolean {
+  return t.hp > 0 && dist(e.x, e.y, t.x, t.y) < Math.max(150, e.range);
+}
+
 export function distSq(ax: number, ay: number, bx: number, by: number): number {
   const dx = ax - bx;
   const dy = ay - by;
@@ -27,6 +33,12 @@ export function distSq(ax: number, ay: number, bx: number, by: number): number {
 
 export function dist(ax: number, ay: number, bx: number, by: number): number {
   return Math.hypot(ax - bx, ay - by);
+}
+
+export const HAZARD_TICK_SECONDS = 0.5;
+
+export function hazardTickDamage(dps: number): number {
+  return Math.round(dps * HAZARD_TICK_SECONDS);
 }
 
 /**

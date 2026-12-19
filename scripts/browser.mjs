@@ -1,0 +1,127 @@
+import assert from 'node:assert/strict';
+import { mkdir, writeFile, readFile } from 'node:fs/promises';
+import { chromium } from 'playwright';
+import { preview } from 'vite';
+
+const dir = process.env.EVIDENCE_DIR || '.audit/browser';
+const key = 'jiange_bahuang_codex_v1';
+await mkdir(dir, { recursive: true });
+const server = await preview({ preview: { host: '127.0.0.1', port: 0, open: false } });
+const url = server.resolvedUrls.local[0];
+const errors = [];
+const results = [];
+let browser;
+try {
+  browser = await chromium.launch({ channel: process.env.CHROME_CHANNEL || 'chrome', headless: true });
+  const p = await browser.newPage({ viewport: { width: 1440, height: 900 }, locale: 'zh-CN' });
+  p.setDefaultTimeout(10000);
+  p.on('pageerror', e => errors.push(e.message));
+  p.on('console', m => { if (m.type() === 'error') errors.push(m.text()); });
+  p.on('requestfailed', r => errors.push([r.url(), r.failure()?.errorText]));
+  p.on('response', r => { if (r.status() >= 400) errors.push([r.url(), r.status()]); });
+  const screen = s => p.locator('body[data-state="' + s + '"]').waitFor();
+  const button = name => p.getByRole('button', { name, exact: true });
+  const shot = name => p.screenshot({ timeout:45000, path: dir + '/' + name + '.png' });
+  const status = async name => {
+    const line = { name, state: await p.locator('body').getAttribute('data-state'), text: await p.locator('body').innerText() };
+    results.push(line);
+    console.log(name, line.state);
+  };
+  await p.goto(url, { waitUntil: 'domcontentloaded' });
+  await screen('title');
+  for (const file of await p.locator('script[src], link[rel=stylesheet], link[rel=icon]').evaluateAll(nodes => nodes.map(n => n.src || n.href))) {
+    if (!file.startsWith(url)) continue;
+    const response = await p.request.get(file);
+    assert.equal(response.status(), 200);
+    assert.deepEqual(await response.body(), await readFile('dist/' + file.slice(url.length)));
+  }
+  await button('八荒图鉴').focus();
+  await p.keyboard.press('Enter');
+  await button('关闭图鉴').focus();
+  await p.keyboard.press('Enter');
+  await screen('title');
+  assert.equal(await button('关闭图鉴').count(), 0);
+  await button('武将与密令').focus();
+  await p.keyboard.press('Enter');
+  await screen('hero_select');
+  await status('keyboard');
+  await p.evaluate(k => {
+    const write = Storage.prototype.setItem;
+    window.allowWrites = false;
+    Storage.prototype.setItem = function(name, value) {
+      if (!window.allowWrites && name === k) throw new DOMException('Storage full', 'QuotaExceededError');
+      return write.call(this, name, value);
+    };
+  }, key);
+  const input = p.locator('input[placeholder*="fazheng"]');
+  for (const command of ['fazheng', 'zhaoyun']) {
+    await input.fill(command);
+    await input.press('Enter');
+    await p.waitForFunction(() => document.querySelector('input')?.value === '');
+  }
+  const storage = () => p.evaluate(k => JSON.parse(localStorage.getItem(k)), key);
+  assert.equal(await storage(), null);
+  await status('pending');
+  assert.match(results.at(-1).text, /刷新或关闭页面/);
+  assert.doesNotMatch(results.at(-1).text, /密令 fazheng 解锁/);
+  await shot('pending');
+  await p.evaluate(() => { window.allowWrites = true; });
+  await p.getByRole('button', { name: /重试|重新保存/ }).first().click();
+  assert.deepEqual((await storage()).unlockedHeroes.sort(), ['fazheng','guanping','jiangwei','zhaotong','zhaoyun']);
+  await p.reload({ waitUntil: 'domcontentloaded' });
+  await screen('title');
+  await button('武将与密令').click();
+  await screen('hero_select');
+  await status('restored');
+  assert.doesNotMatch(results.at(-1).text, /密令 fazheng 解锁/);
+  assert.match(results.at(-1).text, /常山赵子龙/);
+  await button('关闭点将台').click();
+  await screen('title');
+  await button('开始征战').click();
+  await screen('playing');
+  const declare = p.getByRole('button', { name: /提前宣战/ }).first();
+  await declare.evaluate(b => { b.click(); b.click(); });
+  await p.waitForTimeout(200);
+  await status('wave');
+  assert.equal(await declare.count(), 0);
+  await button('重新开始').click();
+  await status('restart');
+  assert.equal(await p.getByRole('dialog').count(), 1);
+  assert.equal(await p.evaluate(() => document.activeElement.textContent.trim()), '继续本局');
+  await shot('restart');
+  await p.keyboard.press('Escape');
+  await screen('playing');
+  await button('暂停游戏').click();
+  await screen('paused');
+  await button('返回主界面').click();
+  await status('leave');
+  assert.equal(await button('确认返回主界面').count(), 1);
+  await p.keyboard.press('Escape');
+  await screen('paused');
+  await button('继续征战').click();
+  await screen('playing');
+  await p.keyboard.press('F1');
+  await p.keyboard.press('g');
+  await p.waitForTimeout(180);
+  await status('village');
+  assert.match(results.at(-1).text, /三国智谋问答（0\/3）/);
+  await shot('village');
+  await p.getByRole('button', { name: /^A\./ }).first().evaluate(b => { b.click(); b.click(); });
+  await p.getByText('三国智谋问答（1/3）').waitFor();
+  await status('answer');
+  assert.match(results.at(-1).text, /回答正确|回答错误。正确答案/);
+  assert.doesNotMatch(results.at(-1).text, /对话或题目已失效/);
+  assert.match(results.at(-1).text, /第 4 波可再来/);
+  await p.keyboard.press('Escape');
+  await p.keyboard.press('b');
+  await p.waitForTimeout(300);
+  await status('return');
+  assert.doesNotMatch(results.at(-1).text, /三国智谋问答/);
+  await shot('return');
+  assert.deepEqual(errors, []);
+} finally {
+  await writeFile(dir + '/results.json', JSON.stringify({ errors, results }, null, 2));
+  if (errors.length) console.error(errors);
+  await browser?.close();
+  await server.close();
+}

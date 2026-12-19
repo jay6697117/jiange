@@ -1,21 +1,26 @@
+import { SquadPicker, type SquadChoice } from './Squad';
 import React, { useEffect } from 'react';
 import { BookOpen, Swords, Users } from 'lucide-react';
-import { DIFFICULTY_CONFIG, HERO_DEFINITIONS } from '../engine/data';
+import { DIFFICULTY_CONFIG, HERO_DEFINITIONS, SKILL_KEYS } from '../engine/data';
 import { DifficultyId, HeroId } from '../engine/types';
 import { GAME_ASSETS } from '../game/assets';
 
-interface TitleScreenProps {
+interface TitleScreenProps extends SquadChoice {
   selectedHero: HeroId;
   difficulty: DifficultyId;
+  disabled: boolean;
   onStartGame: () => void;
   onOpenHeroSelect: () => void;
   onOpenCodex: () => void;
 }
 
 export const TitleScreen: React.FC<TitleScreenProps> = ({
+  botCount,
+  onBotCount,
   selectedHero,
   difficulty,
   onStartGame,
+  disabled,
   onOpenHeroSelect,
   onOpenCodex,
 }) => {
@@ -24,6 +29,8 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (disabled || e.repeat || e.defaultPrevented || e.isComposing ||
+          (e.target !== document.body && e.target !== document.documentElement)) return;
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
         onStartGame();
@@ -31,10 +38,10 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onStartGame]);
+  }, [onStartGame, disabled]);
 
   return (
-    <div className="relative w-full h-full overflow-hidden bg-[#24160F]">
+    <div inert={disabled} className="relative w-full h-full overflow-y-auto bg-[#24160F]">
       {/* Full-bleed Nano Banana 3 Jiange Pass Tabletop Diorama Key Art */}
       <img
         src={GAME_ASSETS.titleDiorama}
@@ -53,19 +60,19 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
       />
 
       {/* Top Negative-Space Title Lockup (occupies calm golden sky upper 38%) */}
-      <div className="relative z-10 flex flex-col items-center justify-between h-full px-6 pt-7 pb-5">
-        <div className="flex flex-col items-center text-center max-w-2xl">
+      <div className="title-stage relative z-10 flex flex-col items-center justify-between min-h-full gap-6 px-3 sm:px-6 pt-7 pb-5">
+        <div className="flex flex-col items-center text-center w-full max-w-2xl">
           {/* Sculpted inline SVG Crest + Carved Bronze Title Emblem */}
-          <div className="flex items-center gap-4 mb-1">
+          <div className="flex items-center justify-center gap-2 sm:gap-4 mb-1 w-full">
             <img
               src={GAME_ASSETS.emblemCrest}
               alt="剑阁五灵虎符徽章"
               referrerPolicy="no-referrer"
-              className="w-16 h-16 rounded-full border-3 border-[#F5B027] shadow-[0_5px_14px_rgba(20,10,4,0.75)] object-cover"
+              className="w-12 h-12 sm:w-16 sm:h-16 shrink-0 rounded-full border-3 border-[#F5B027] shadow-[0_5px_14px_rgba(20,10,4,0.75)] object-cover"
             />
             <svg
               viewBox="0 0 460 112"
-              className="w-[330px] sm:w-[440px] h-auto drop-shadow-[0_6px_12px_rgba(20,10,4,0.75)]"
+              className="min-w-0 w-[330px] sm:w-[440px] h-auto drop-shadow-[0_6px_12px_rgba(20,10,4,0.75)]"
               role="img"
               aria-label="守卫剑阁：横扫八荒"
             >
@@ -125,7 +132,8 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
 
         {/* Bottom Action Cluster (<= 3 actions, cleanly leaving center fortress untouched!) */}
         <div className="flex flex-col items-center gap-3 w-full max-w-4xl">
-          <div className="flex flex-wrap items-center justify-center gap-3">
+          <SquadPicker botCount={botCount} onBotCount={onBotCount} />
+          <div className="title-actions flex flex-wrap items-center justify-center gap-3">
             <button
               type="button"
               data-start="true"
@@ -138,8 +146,9 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
 
             <button
               type="button"
+              data-guard-click
               onClick={onOpenHeroSelect}
-              className="clash-btn-jade px-6 py-3.5 rounded-xl text-base font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap shrink-0"
+              className="clash-btn-jade px-4 sm:px-6 py-3.5 rounded-xl text-base font-bold flex items-center gap-2 cursor-pointer whitespace-nowrap shrink-0"
             >
               <Users className="w-5 h-5" />
               武将与密令
@@ -147,8 +156,9 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
 
             <button
               type="button"
+              data-guard-click
               onClick={onOpenCodex}
-              className="wood-panel px-5 py-3.5 rounded-xl text-base font-bold text-[#F8EED8] hover:brightness-110 transition-transform active:translate-y-0.5 flex items-center gap-2 cursor-pointer whitespace-nowrap shrink-0"
+              className="wood-panel px-4 sm:px-5 py-3.5 rounded-xl text-base font-bold text-[#F8EED8] hover:brightness-110 transition-transform active:translate-y-0.5 flex items-center gap-2 cursor-pointer whitespace-nowrap shrink-0"
             >
               <BookOpen className="w-5 h-5 text-[#F5B027]" />
               八荒图鉴
@@ -156,8 +166,9 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
           </div>
 
           {/* Single flat borderless control hint line */}
-          <p className="text-xs sm:text-sm font-medium text-[#EBDCC1]/95 tracking-wide text-center sm:whitespace-nowrap">
-            WASD/右键移动 · Q/空格/E/R 技能 · Tab 切包 · ZXC 军令 · F 铸造 · B 回城 · P 暂停
+          <p className="text-sm font-medium text-[#EBDCC1]/95 tracking-wide text-center text-stroke-sm">
+            <span className="block sm:hidden">拖动行走 · 点敌锁定 · 地图传送</span>
+            <span className="hidden sm:inline">WASD/右键移动 · {Object.values(SKILL_KEYS).join(' · ')} · Tab 切包 · ZXC 军令 · F 铸造 · B 回城 · P 暂停</span>
           </p>
         </div>
       </div>

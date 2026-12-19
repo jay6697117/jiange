@@ -1,20 +1,26 @@
-import { SoundEvent } from '../engine/types';
+import { secondaryGain, soundGain } from '../engine/combatFeedback';
+import type { SoundEvent } from '../engine/types';
 
 class GameAudioEngine {
   private ctx: AudioContext | null = null;
   private muted = false;
+  private impactNoise: AudioBuffer | null = null;
 
   private ensureContext(): AudioContext | null {
     if (this.muted || typeof window === 'undefined') return null;
     if (!this.ctx) {
       const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
       if (!Ctx) return null;
-      this.ctx = new Ctx();
+      this.ctx = new Ctx({ latencyHint: 'interactive' });
     }
     if (this.ctx.state === 'suspended') {
       this.ctx.resume().catch(() => {});
     }
     return this.ctx;
+  }
+
+  unlock(): void {
+    this.ensureContext();
   }
 
   setMuted(m: boolean): void {
@@ -25,9 +31,60 @@ class GameAudioEngine {
     return this.muted;
   }
 
-  play(ev: SoundEvent): void {
+  private playContact(ctx: AudioContext, heavy: boolean): void {
+    const now = ctx.currentTime;
+    const end = now + (heavy ? 0.125 : 0.062);
+
+    const body = ctx.createOscillator();
+    const bodyGain = ctx.createGain();
+    body.type = heavy ? 'triangle' : 'sine';
+    body.frequency.setValueAtTime(heavy ? 156 : 235, now);
+    body.frequency.exponentialRampToValueAtTime(heavy ? 54 : 94, now + (heavy ? 0.076 : 0.036));
+    bodyGain.gain.setValueAtTime(0.001, now);
+    bodyGain.gain.linearRampToValueAtTime(heavy ? 0.21 : 0.125, now + 0.002);
+    bodyGain.gain.exponentialRampToValueAtTime(0.001, end);
+    body.connect(bodyGain).connect(ctx.destination);
+    body.start(now);
+    body.stop(end);
+
+    if (!this.impactNoise) {
+      const buffer = ctx.createBuffer(1, Math.ceil(ctx.sampleRate * 0.075), ctx.sampleRate);
+      const samples = buffer.getChannelData(0);
+      let seed = 0x47af31;
+      for (let i = 0; i < samples.length; i++) {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        samples[i] = seed / 0x80000000 - 1;
+      }
+      this.impactNoise = buffer;
+    }
+    const edge = ctx.createBufferSource();
+    edge.buffer = this.impactNoise;
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(heavy ? 1850 : 1200, now);
+    filter.Q.setValueAtTime(heavy ? 1.8 : 0.85, now);
+    const edgeGain = ctx.createGain();
+    edgeGain.gain.setValueAtTime(heavy ? 0.4 : 0.22, now);
+    edgeGain.gain.exponentialRampToValueAtTime(0.001, now + (heavy ? 0.073 : 0.027));
+    edge.connect(filter).connect(edgeGain).connect(ctx.destination);
+    edge.start(now);
+    edge.stop(now + (heavy ? 0.074 : 0.03));
+  }
+
+  playQueued(queue: SoundEvent[]): void {
+    if (!queue.length) return;
+    const secondary = secondaryGain(queue);
+    for (const ev of queue) this.play(ev, soundGain(ev, secondary));
+    queue.length = 0;
+  }
+
+  play(ev: SoundEvent, level = 1): void {
     const ctx = this.ensureContext();
     if (!ctx) return;
+    if (ev.type === 'contact' || ev.type === 'contact_heavy') {
+      this.playContact(ctx, ev.type === 'contact_heavy');
+      return;
+    }
 
     const now = ctx.currentTime;
     const pitchJitter = 0.92 + Math.random() * 0.16;
@@ -35,7 +92,11 @@ class GameAudioEngine {
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.connect(gain);
-    gain.connect(ctx.destination);
+    if (level < 1) {
+      const trim = ctx.createGain();
+      trim.gain.value = level;
+      gain.connect(trim).connect(ctx.destination);
+    } else gain.connect(ctx.destination);
 
     switch (ev.type) {
       case 'swing': {
@@ -48,24 +109,34 @@ class GameAudioEngine {
         osc.stop(now + 0.1);
         break;
       }
-      case 'hit': {
-        osc.type = 'square';
-        osc.frequency.setValueAtTime(150 * pitchJitter, now);
-        osc.frequency.exponentialRampToValueAtTime(55, now + 0.07);
-        gain.gain.setValueAtTime(0.06, now);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.08);
+      case 'death': {
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(102 * pitchJitter, now);
+        osc.frequency.exponentialRampToValueAtTime(55, now + 0.055);
+        gain.gain.setValueAtTime(0.04, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.075);
         osc.start(now);
-        osc.stop(now + 0.085);
+        osc.stop(now + 0.08);
         break;
       }
-      case 'crit': {
-        osc.type = 'sawtooth';
-        osc.frequency.setValueAtTime(520 * pitchJitter, now);
-        osc.frequency.exponentialRampToValueAtTime(190, now + 0.16);
-        gain.gain.setValueAtTime(0.11, now);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
+      case 'warning': {
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(480, now);
+        osc.frequency.setValueAtTime(720, now + 0.06);
+        gain.gain.setValueAtTime(0.09, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.2);
         osc.start(now);
-        osc.stop(now + 0.19);
+        osc.stop(now + 0.205);
+        break;
+      }
+      case 'danger_impact': {
+        osc.type = 'square';
+        osc.frequency.setValueAtTime(105, now);
+        osc.frequency.exponentialRampToValueAtTime(48, now + 0.11);
+        gain.gain.setValueAtTime(0.075, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
+        osc.start(now);
+        osc.stop(now + 0.145);
         break;
       }
       case 'skill': {

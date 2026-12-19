@@ -1,33 +1,22 @@
 import React, { useState } from 'react';
 import { Flame, Hammer, Lock, Shield, ShoppingBag, Sparkles, X } from 'lucide-react';
-import { ITEMS, RECIPES } from '../engine/data';
+import { ITEMS, MANDATE_CARDS, RECIPES, SHOP_ITEM_IDS } from '../engine/data';
+import { mandatePreview } from '../engine/mandates';
+import { fortifyLimit } from '../engine/protection';
 import { HudSnapshot } from '../engine/types';
 
 interface ForgeDrawerProps {
   hud: HudSnapshot;
   onBuyItem: (itemId: string) => string | null;
   onForgeRecipe: (recipeId: string) => string | null;
-  onBuyTome: (attr: 'str' | 'agi' | 'int') => string | null;
+  onBuyTome: (attr: 'str' | 'agi' | 'int', count?: 1 | 5, requestId?: string) => string | null;
   onUpgradeTower: (towerId: string) => string | null;
   onFortifyKongming: () => string | null;
   onUpgradeMandate: () => string | null;
   onClose: () => void;
 }
 
-const SHOP_ITEM_IDS = [
-  'steel_blade',
-  'chain_mail',
-  'wind_boots',
-  'vamp_mask',
-  'armor_piercer',
-  'bamboo_scroll',
-  'butian_stone',
-  'hp_elixir',
-  'kongming_aegis',
-  'invuln_cloak',
-  'revive_ankh',
-  'sun_moon_wheel',
-];
+let nextTomeRequest = 0;
 
 export const ForgeDrawer: React.FC<ForgeDrawerProps> = ({
   hud,
@@ -39,6 +28,12 @@ export const ForgeDrawer: React.FC<ForgeDrawerProps> = ({
   onUpgradeMandate,
   onClose,
 }) => {
+  const tomeEventIds = React.useRef(new WeakMap<Event, string>());
+  const buyFive = (event: React.MouseEvent, attr: 'str' | 'agi' | 'int', label: string) => {
+    let requestId = tomeEventIds.current.get(event.nativeEvent);
+    if (!requestId) { requestId = `tome-${++nextTomeRequest}`; tomeEventIds.current.set(event.nativeEvent, requestId); }
+    handleAction(() => onBuyTome(attr, 5, requestId), `${label} +60！`);
+  };
   const [tab, setTab] = useState<'forge' | 'shop' | 'defense'>('forge');
   const [feedback, setFeedback] = useState<string | null>(null);
 
@@ -58,9 +53,15 @@ export const ForgeDrawer: React.FC<ForgeDrawerProps> = ({
   const visibleRecipes = RECIPES.filter(
     (r) => !r.heroExclusive || r.heroExclusive === hud.hero.id,
   );
+  const cap = fortifyLimit(hud.difficulty, hud.hero.id);
+  const atFortifyCap = hud.kongming.fortifyLevel >= cap;
+  const nextFortify = hud.kongming.fortifyLevel + 1;
+  const fortifyHealing = Math.min(3800, hud.kongming.maxHp + 3200 - hud.kongming.hp);
+  const upgradeWood = 12 * hud.mandateLevel;
+  const atMandateCap = hud.mandateLevel >= 5;
 
   return (
-    <div className="fixed inset-y-0 right-0 z-40 w-full max-w-[440px] p-3 pointer-events-auto flex flex-col">
+    <div className="fixed inset-y-0 right-0 z-40 w-full max-w-[440px] p-1.5 sm:p-3 pointer-events-auto flex flex-col">
       <div className="wood-panel rounded-2xl flex-1 flex flex-col overflow-hidden">
         {/* Top Bar */}
         <div className="flex items-center justify-between px-4 py-3 border-b border-[#8B6232]/60 bg-[#2C1810]">
@@ -68,7 +69,7 @@ export const ForgeDrawer: React.FC<ForgeDrawerProps> = ({
             <h2 className="font-display text-2xl text-[#FFD452] text-stroke-sm">
               蒲元铁匠铺 · 神兵军需
             </h2>
-            <div className="flex items-center gap-3 text-xs font-bold mt-0.5 tabular-nums">
+            <div className="flex flex-wrap items-center gap-x-3 text-sm font-bold mt-0.5 tabular-nums">
               <span className="text-[#FDE047]">金币 {hud.gold}</span>
               <span className="text-[#6EE7B7]">木材 {hud.wood}</span>
               <span className="text-[#DFC8A2]">
@@ -78,6 +79,7 @@ export const ForgeDrawer: React.FC<ForgeDrawerProps> = ({
           </div>
           <button
             type="button"
+            data-guard-click
             onClick={onClose}
             aria-label="关闭铁匠铺"
             className="w-9 h-9 rounded-lg bg-[#3C2216] border-2 border-[#8B6232] flex items-center justify-center text-[#F8EED8] hover:border-[#FFD452] cursor-pointer"
@@ -87,11 +89,11 @@ export const ForgeDrawer: React.FC<ForgeDrawerProps> = ({
         </div>
 
         {/* Segmented Tabs */}
-        <div className="grid grid-cols-3 gap-1.5 p-2.5 bg-[#26140D]">
+        <div className="grid grid-cols-3 gap-1 p-1.5 sm:p-2.5 bg-[#26140D]">
           <button
             type="button"
             onClick={() => setTab('forge')}
-            className={`py-2 rounded-lg text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap ${
+            className={`py-2 rounded-lg text-sm font-black flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap ${
               tab === 'forge'
                 ? 'bg-[#C8821A] text-[#281305] border border-[#FFE082]'
                 : 'bg-[#3A2216] text-[#DFC8A2] hover:text-white'
@@ -103,7 +105,7 @@ export const ForgeDrawer: React.FC<ForgeDrawerProps> = ({
           <button
             type="button"
             onClick={() => setTab('shop')}
-            className={`py-2 rounded-lg text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap ${
+            className={`py-2 rounded-lg text-sm font-black flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap ${
               tab === 'shop'
                 ? 'bg-[#C8821A] text-[#281305] border border-[#FFE082]'
                 : 'bg-[#3A2216] text-[#DFC8A2] hover:text-white'
@@ -115,7 +117,7 @@ export const ForgeDrawer: React.FC<ForgeDrawerProps> = ({
           <button
             type="button"
             onClick={() => setTab('defense')}
-            className={`py-2 rounded-lg text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap ${
+            className={`py-2 rounded-lg text-sm font-black flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap ${
               tab === 'defense'
                 ? 'bg-[#C8821A] text-[#281305] border border-[#FFE082]'
                 : 'bg-[#3A2216] text-[#DFC8A2] hover:text-white'
@@ -127,13 +129,13 @@ export const ForgeDrawer: React.FC<ForgeDrawerProps> = ({
         </div>
 
         {feedback && (
-          <div className="mx-3 mt-2 px-3 py-1.5 rounded-lg bg-[#20120B] border border-[#C89B54] text-xs font-bold text-[#FDE047]">
+          <div className="mx-3 mt-2 px-3 py-1.5 rounded-lg bg-[#20120B] border border-[#C89B54] text-sm font-bold text-[#FDE047]">
             {feedback}
           </div>
         )}
 
         {/* Tab Body */}
-        <div className="flex-1 overflow-y-auto p-3 space-y-2.5">
+        <div key={tab} className="flex-1 overflow-y-auto overscroll-contain p-2 sm:p-3 space-y-2.5">
           {tab === 'forge' &&
             visibleRecipes.map((rec) => {
               const resItem = ITEMS[rec.resultItemId];
@@ -170,10 +172,10 @@ export const ForgeDrawer: React.FC<ForgeDrawerProps> = ({
                         <div className="text-sm font-black text-[#FFF3D6] flex items-center gap-1.5">
                           {resItem.name}
                           {rec.heroExclusive && (
-                            <span className="text-[11px] text-[#38BDF8]">专属</span>
+                            <span className="text-sm text-[#38BDF8]">专属</span>
                           )}
                         </div>
-                        <p className="text-[11px] text-[#D8C2A0] leading-snug">
+                        <p className="text-sm text-[#D8C2A0] leading-snug">
                           {resItem.description}
                         </p>
                       </div>
@@ -181,7 +183,7 @@ export const ForgeDrawer: React.FC<ForgeDrawerProps> = ({
                   </div>
 
                   {/* Ingredients Checklist */}
-                  <div className="flex flex-wrap items-center gap-2 mt-2 text-[11px] font-bold">
+                  <div className="flex flex-wrap items-center gap-2 mt-2 text-sm font-bold">
                     {Array.from(countsNeeded.entries()).map(([ingId, qty]) => {
                       const have = ownedCount(ingId);
                       const ok = have >= qty;
@@ -202,7 +204,7 @@ export const ForgeDrawer: React.FC<ForgeDrawerProps> = ({
                   </div>
 
                   <div className="flex items-center justify-between mt-2.5 pt-2 border-t border-[#5A3B1E]">
-                    <span className="text-xs font-bold tabular-nums text-[#EBD6B2]">
+                    <span className="text-sm font-bold tabular-nums text-[#EBD6B2]">
                       {rec.goldCost} 金 · {rec.woodCost} 木
                     </span>
                     <button
@@ -210,7 +212,7 @@ export const ForgeDrawer: React.FC<ForgeDrawerProps> = ({
                       onClick={() =>
                         handleAction(() => onForgeRecipe(rec.id), `铸造成功：${resItem.name}！`)
                       }
-                      className={`px-3.5 py-1.5 rounded-lg text-xs font-black cursor-pointer whitespace-nowrap ${
+                      className={`px-3.5 py-1.5 rounded-lg text-sm font-black cursor-pointer whitespace-nowrap ${
                         canForge ? 'clash-btn-jade' : 'bg-[#422A1C] text-[#A89172] border border-[#6E4B28]'
                       }`}
                     >
@@ -221,6 +223,9 @@ export const ForgeDrawer: React.FC<ForgeDrawerProps> = ({
               );
             })}
 
+          {tab === 'shop' && (
+            <p className="text-sm text-amber-100">装备词条仅当前包生效。昆仑镜与昊天塔光环跨包，已获兽灵保留。快捷药按 1 / 2 / 3 可直接使用两包物品。</p>
+          )}
           {tab === 'shop' &&
             SHOP_ITEM_IDS.map((id) => {
               const item = ITEMS[id];
@@ -246,13 +251,13 @@ export const ForgeDrawer: React.FC<ForgeDrawerProps> = ({
                       {locked ? <Lock className="w-4 h-4" /> : item.iconGlyph}
                     </div>
                     <div className="min-w-0">
-                      <div className="text-xs font-black text-[#FFF3D6] truncate">
+                      <div className="text-sm font-black text-[#FFF3D6]">
                         {item.name}
                         {item.requiresBlackMarket && (
-                          <span className="ml-1.5 text-[10px] text-[#C084FC]">黑市奇宝</span>
+                          <span className="ml-1.5 text-sm text-[#C084FC]">黑市奇宝</span>
                         )}
                       </div>
-                      <p className="text-[11px] text-[#CFB894] line-clamp-1">{item.description}</p>
+                      <p className="text-sm text-[#CFB894]">{item.description}</p>
                     </div>
                   </div>
                   <button
@@ -261,7 +266,7 @@ export const ForgeDrawer: React.FC<ForgeDrawerProps> = ({
                     onClick={() =>
                       handleAction(() => onBuyItem(id), `已购入 ${item.name}`)
                     }
-                    className={`px-3 py-1.5 rounded-lg text-xs font-black shrink-0 tabular-nums cursor-pointer whitespace-nowrap ${
+                    className={`px-3 py-1.5 rounded-lg text-sm font-black shrink-0 tabular-nums cursor-pointer whitespace-nowrap ${
                       locked
                         ? 'bg-[#311E15] text-[#8E7358] cursor-not-allowed'
                         : canAfford
@@ -283,17 +288,20 @@ export const ForgeDrawer: React.FC<ForgeDrawerProps> = ({
                   <span className="text-sm font-black text-[#A7F3D0]">
                     加固诸葛亮八卦坛（Lv.{hud.kongming.fortifyLevel}）
                   </span>
-                  <span className="text-xs font-bold text-[#FDE047] tabular-nums">
-                    {600 * (hud.kongming.fortifyLevel + 1)}金 · {10 * (hud.kongming.fortifyLevel + 1)}木
+                  <span className="text-sm font-bold text-[#FDE047] tabular-nums">
+                    {atFortifyCap ? '已达上限' : `${600 * nextFortify}金 · ${10 * nextFortify}木`}
                   </span>
                 </div>
-                <p className="text-[11px] text-[#D1FAE5] mt-1">
-                  孔明生命+3200、护甲+5、护盾+1400、反伤+5%
+                <p className="text-sm text-[#D1FAE5] mt-1">
+                  {Number.isFinite(cap) && `本局上限${cap}级。 `}
+                  {!atFortifyCap && `上限+3200、回血${fortifyHealing}、护甲+5、护盾+1400、`}
+                  {hud.kongming.guanluBlessed ? '反伤维持50%' : '每级反伤加5个百分点，上限45%'}
                 </p>
                 <button
                   type="button"
+                  disabled={atFortifyCap}
                   onClick={() => handleAction(onFortifyKongming, '剑阁八卦坛已加固！')}
-                  className="clash-btn-jade w-full mt-2 py-2 rounded-lg text-xs font-black cursor-pointer"
+                  className="clash-btn-jade w-full mt-2 py-2 rounded-lg text-sm font-black cursor-pointer disabled:opacity-50"
                 >
                   强化孔明本体防线
                 </button>
@@ -306,28 +314,33 @@ export const ForgeDrawer: React.FC<ForgeDrawerProps> = ({
                     <Flame className="w-4 h-4 text-[#F59E0B]" />
                     皇家军令升阶（Lv.{hud.mandateLevel}/5）
                   </span>
-                  <span className="text-xs font-bold text-[#6EE7B7] tabular-nums">
-                    {hud.mandateLevel >= 5 ? '满级' : `${12 * hud.mandateLevel} 木`}
+                  <span className="text-sm font-bold text-[#6EE7B7] tabular-nums">
+                    {atMandateCap ? '满级' : `${upgradeWood} 木`}
                   </span>
                 </div>
-                <p className="text-[11px] text-[#EBD6B2] mt-1">
-                  每升 1 级令全部军令卡牌威力、血量与赏金提升 +35%
-                </p>
+                <dl className="space-y-1.5 text-sm text-[#EBD6B2] mt-2" aria-label={atMandateCap ? '满级军令效果' : '本级与下级军令效果'}>
+                  {Object.values(MANDATE_CARDS).map(card => (
+                    <div key={card.id} className="rounded-md bg-black/20 px-2 py-1.5">
+                      <dt className="font-black text-[#FDE68A]">{card.name}</dt>
+                      <dd>{mandatePreview(card.id, hud.mandateLevel, hud.wave, hud.hero.atk)}</dd>
+                    </div>
+                  ))}
+                </dl>
                 <button
                   type="button"
-                  disabled={hud.mandateLevel >= 5}
-                  onClick={() => handleAction(onUpgradeMandate, '军令锦囊威力大增！')}
-                  className="clash-btn-gold w-full mt-2 py-2 rounded-lg text-xs font-black cursor-pointer disabled:opacity-50"
+                  disabled={atMandateCap}
+                  onClick={() => handleAction(onUpgradeMandate, '军令已升阶')}
+                  className="clash-btn-gold w-full mt-2 py-2 rounded-lg text-sm font-black cursor-pointer disabled:opacity-50"
                 >
-                  {hud.mandateLevel >= 5 ? '已达最高阶' : '木材升阶军令'}
+                  {atMandateCap ? '已达最高阶' : '木材升阶军令'}
                 </button>
               </div>
 
               {/* 4 Towers */}
               <div className="bg-[#2B1910] border border-[#6E4B28] rounded-xl p-3 space-y-2">
-                <div className="text-xs font-black text-[#FFD452]">剑阁四方守城箭塔</div>
+                <div className="text-sm font-black text-[#FFD452]">剑阁四方守城箭塔</div>
                 {hud.towers.map((t) => (
-                  <div key={t.id} className="flex items-center justify-between gap-2 text-xs">
+                  <div key={t.id} className="flex items-center justify-between gap-2 text-sm">
                     <div>
                       <span className="font-bold text-[#FFF3D6]">{t.name}</span>
                       <span className="ml-2 text-[#BFA582] tabular-nums">
@@ -338,7 +351,7 @@ export const ForgeDrawer: React.FC<ForgeDrawerProps> = ({
                       type="button"
                       disabled={t.level >= t.maxLevel}
                       onClick={() => handleAction(() => onUpgradeTower(t.id), `${t.name} 升级成功！`)}
-                      className="clash-btn-gold px-2.5 py-1 rounded-md text-[11px] font-black cursor-pointer disabled:opacity-45 whitespace-nowrap"
+                      className="clash-btn-gold px-2.5 py-1 rounded-md text-sm font-black cursor-pointer disabled:opacity-45 whitespace-nowrap"
                     >
                       {t.level >= t.maxLevel ? '满级' : `${450 * t.level}金 ${4 * t.level}木`}
                     </button>
@@ -348,7 +361,7 @@ export const ForgeDrawer: React.FC<ForgeDrawerProps> = ({
 
               {/* Infinite Attribute Tomes */}
               <div className="bg-[#2B1910] border border-[#6E4B28] rounded-xl p-3">
-                <div className="flex items-center gap-1.5 text-xs font-black text-[#FFD452] mb-2">
+                <div className="flex items-center gap-1.5 text-sm font-black text-[#FFD452] mb-2">
                   <Sparkles className="w-4 h-4" />
                   无限研读属性兵书（950 金 / 本）
                 </div>
@@ -356,24 +369,30 @@ export const ForgeDrawer: React.FC<ForgeDrawerProps> = ({
                   <button
                     type="button"
                     onClick={() => handleAction(() => onBuyTome('str'), '力量 +12！')}
-                    className="clash-btn-crimson py-2 rounded-lg text-xs font-black cursor-pointer"
+                    className="clash-btn-crimson py-2 rounded-lg text-sm font-black cursor-pointer"
                   >
                     力量 +12
                   </button>
                   <button
                     type="button"
                     onClick={() => handleAction(() => onBuyTome('agi'), '敏捷 +12！')}
-                    className="clash-btn-jade py-2 rounded-lg text-xs font-black cursor-pointer"
+                    className="clash-btn-jade py-2 rounded-lg text-sm font-black cursor-pointer"
                   >
                     敏捷 +12
                   </button>
                   <button
                     type="button"
                     onClick={() => handleAction(() => onBuyTome('int'), '智力 +12！')}
-                    className="clash-btn-gold py-2 rounded-lg text-xs font-black cursor-pointer"
+                    className="clash-btn-gold py-2 rounded-lg text-sm font-black cursor-pointer"
                   >
                     智力 +12
                   </button>
+                </div>
+                <p className="mt-3 mb-2 text-sm font-bold text-[#DFC8A2]">一次 5 本：4750 金，单项属性 +60</p>
+                <div className="grid grid-cols-3 gap-2">
+                  <button type="button" onClick={(event) => buyFive(event, 'str', '力量')} className="clash-btn-crimson py-2 rounded-lg text-sm font-black cursor-pointer">力量 +60</button>
+                  <button type="button" onClick={(event) => buyFive(event, 'agi', '敏捷')} className="clash-btn-jade py-2 rounded-lg text-sm font-black cursor-pointer">敏捷 +60</button>
+                  <button type="button" onClick={(event) => buyFive(event, 'int', '智力')} className="clash-btn-gold py-2 rounded-lg text-sm font-black cursor-pointer">智力 +60</button>
                 </div>
               </div>
             </div>

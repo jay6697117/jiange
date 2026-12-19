@@ -1,6 +1,85 @@
-import { GameState } from '../engine/types';
+import { drawWarningGround, drawWarningOverlay, warningPath } from './warningOverlay';
+import type { Camera } from './viewport';
+import type { GameState, Particle } from '../engine/types';
 
 const INK = '#24140D';
+const TAU = Math.PI * 2;
+
+function drawDangerImpact(
+  ctx: CanvasRenderingContext2D, { zone, skillType }: NonNullable<Particle['dangerImpact']>, progress: number,
+) {
+  const { x, y, radius } = zone;
+  const blast = warningPath(zone, 0);
+  ctx.clip(blast);
+  ctx.fillStyle = skillType === 'poison_nova' ? '#b634ba55' : '#ff63202b';
+  ctx.fill(blast);
+  ctx.lineWidth = 13;
+  ctx.strokeStyle = '#ffb261b3';
+  ctx.stroke(blast);
+  ctx.translate(x, y);
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.strokeStyle = '#fff1ae';
+  ctx.lineWidth = 5;
+
+  if (zone.kind === 'capsule') {
+    const dx = x - zone.fromX;
+    const dy = y - zone.fromY;
+    ctx.rotate(Math.atan2(dy, dx));
+    const length = Math.hypot(dx, dy);
+    for (let i = -2; i <= 2; i++) {
+      ctx.moveTo(-length - radius * .5 + length * progress, i * 22);
+      ctx.lineTo(radius * (.86 - .16 * Math.abs(i)), i * 22);
+    }
+  } else if (skillType === 'whirlwind') {
+    ctx.rotate(progress * Math.PI);
+    for (let i = 0; i < 3; i++) {
+      ctx.moveTo(0, -radius * .92);
+      ctx.bezierCurveTo(radius * .86, -radius * .85, radius, radius * .25, 0, radius * .22);
+      ctx.rotate(TAU / 3);
+    }
+  } else if (skillType === 'thunder_storm') {
+    ctx.strokeStyle = '#a5ceff';
+    ctx.lineWidth = 8;
+    for (let i = -1; i <= 1; i++) {
+      ctx.moveTo(i * 90 + 30, -radius);
+      ctx.lineTo(i * 82 - 18, -18);
+      ctx.lineTo(i * 82 + 20, -30);
+      ctx.lineTo(i * 78 - 24, radius * (.6 + progress));
+    }
+  } else if (skillType === 'poison_nova') {
+    ctx.strokeStyle = '#f59cff';
+    for (let i = 0; i < 17; i++) {
+      const distance = radius * (.27 + (i % 4) * .18);
+      const r = 4 + (7 + i % 5) * progress;
+      const offset = i * 2.4;
+      const cx = distance * Math.cos(offset);
+      const cy = distance * Math.sin(offset) - progress * 20;
+      ctx.moveTo(cx + r, cy);
+      ctx.arc(cx, cy, r, 0, TAU);
+    }
+  } else if (skillType === 'meteor_silence') {
+    ctx.strokeStyle = '#ff9ea5';
+    ctx.arc(0, 0, radius * .45, 0, TAU);
+    ctx.moveTo(-radius * .33, -radius * .33);
+    ctx.lineTo(radius * .33, radius * .33);
+    for (const side of [-1, 1]) {
+      ctx.moveTo(side * 105 - 26, -radius);
+      ctx.lineTo(side * 105 + 26, radius * (.5 + progress));
+    }
+  } else {
+    const spokes = skillType === 'bahuang_cataclysm' ? 8 : 12;
+    const inner = zone.kind === 'ring' ? zone.innerRadius : radius * .3;
+    const start = inner + (radius - inner) * progress * .75;
+    for (let i = 0; i < spokes; i++) {
+      ctx.moveTo(start, 0);
+      ctx.lineTo(radius, 0);
+      ctx.rotate(TAU / spokes);
+    }
+  }
+  ctx.stroke();
+}
 
 export class VfxRenderer {
   private vignetteCache: HTMLCanvasElement | null = null;
@@ -149,51 +228,23 @@ export class VfxRenderer {
     }
   }
 
-  /**
-   * High-clarity Boss / Elite Danger Telegraphs with filling sweep & warning pulse
-   */
   drawTelegraphs(ctx: CanvasRenderingContext2D, state: GameState): void {
-    const t = state.elapsed;
-    for (const e of state.enemies) {
-      if (e.dying || e.telegraphTimer <= 0) continue;
-      const pct = Math.max(0, Math.min(1, 1 - e.telegraphTimer / e.telegraphMax));
-      const r = e.telegraphRadius;
-
+    // Keep the blast under character silhouettes and any newly locked danger.
+    for (const p of state.particles) {
+      if (!p.active || !p.dangerImpact) continue;
       ctx.save();
-      ctx.translate(e.telegraphX, e.telegraphY);
-
-      // Soft crimson warning zone
-      const bg = ctx.createRadialGradient(0, 0, r * 0.1, 0, 0, r);
-      bg.addColorStop(0, 'rgba(239, 68, 68, 0.12)');
-      bg.addColorStop(1, 'rgba(239, 68, 68, 0.34)');
-      ctx.fillStyle = bg;
-      ctx.beginPath();
-      ctx.ellipse(0, 0, r, r * 0.82, 0, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Expanding inner detonation ring
-      ctx.fillStyle = `rgba(250, 204, 21, ${(0.28 + pct * 0.32).toFixed(2)})`;
-      ctx.beginPath();
-      ctx.ellipse(0, 0, r * pct, r * 0.82 * pct, 0, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Rotating outer danger chevrons
-      ctx.strokeStyle = '#EF4444';
-      ctx.lineWidth = 4;
-      ctx.beginPath();
-      ctx.ellipse(0, 0, r, r * 0.82, 0, 0, Math.PI * 2);
-      ctx.stroke();
-
-      ctx.strokeStyle = '#FEF08A';
-      ctx.lineWidth = 2.5;
-      ctx.setLineDash([14, 10]);
-      ctx.lineDashOffset = -t * 50;
-      ctx.beginPath();
-      ctx.ellipse(0, 0, r * 0.94, r * 0.82 * 0.94, 0, 0, Math.PI * 2);
-      ctx.stroke();
-
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.globalAlpha = p.alpha;
+      drawDangerImpact(ctx, p.dangerImpact, 1 - p.life / p.maxLife);
       ctx.restore();
     }
+    for (const e of state.enemies) {
+      if (!e.dying && e.telegraphTimer > 0) drawWarningGround(ctx, e);
+    }
+  }
+
+  drawWarningOverlay(ctx: CanvasRenderingContext2D, state: GameState, camera: Camera): void {
+    drawWarningOverlay(ctx, state, camera);
   }
 
   /**
@@ -343,7 +394,7 @@ export class VfxRenderer {
     ctx.save();
     for (let i = 0; i < state.particles.length; i++) {
       const p = state.particles[i];
-      if (!p.active) continue;
+      if (!p.active || p.dangerImpact) continue;
       const progress = 1 - p.life / p.maxLife;
       const a = Math.max(0, Math.min(1, p.alpha));
 
@@ -500,6 +551,7 @@ export class VfxRenderer {
     viewH: number,
     camLeft: number,
     camTop: number,
+    scale = 1,
   ): void {
     const t = state.elapsed;
 
@@ -557,8 +609,8 @@ export class VfxRenderer {
 
     // 4. Offscreen Assassin Ambush Tactical Pointer
     if (state.assassinAlertTimer > 0 && state.assassinLastPos) {
-      const sx = state.assassinLastPos.x - camLeft;
-      const sy = state.assassinLastPos.y - camTop;
+      const sx = (state.assassinLastPos.x - camLeft) * scale;
+      const sy = (state.assassinLastPos.y - camTop) * scale;
       if (sx < 40 || sx > viewW - 40 || sy < 40 || sy > viewH - 40) {
         const cx = Math.max(66, Math.min(viewW - 66, sx));
         const cy = Math.max(96, Math.min(viewH - 140, sy));

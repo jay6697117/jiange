@@ -1,4 +1,8 @@
 import {
+  canCallWaveEarly, earlyBonus, getOpeningFeedback, isOpeningAvailable, isOpeningTowerReady,
+  OPENING_GATE_TOWER, OPENING_RALLY, recordOpeningDamage, type OpeningChoice,
+} from './opening';
+import {
   DIFFICULTY_CONFIG,
   HERO_DEFINITIONS,
   HERO_SPAWN_POS,
@@ -6,9 +10,11 @@ import {
   KONGMING_POS,
   MAIN_WAYPOINTS,
   MANDATE_CARDS,
+  MYSTIC_HEAL,
   NPCS,
   QUIZ_QUESTIONS,
   RECIPES,
+  SHOP_ITEM_IDS,
   STEALTH_LEFT_WAYPOINTS,
   STEALTH_RIGHT_WAYPOINTS,
   WAVES,
@@ -17,21 +23,32 @@ import {
   WORLD_WIDTH,
   ZONE_WARPS,
 } from './data';
+import { beginDamageAction, finishCombatFeedbackFrame, queueSound, recordEnemyDamage } from './combatFeedback';
+import { MANDATE_DECK, MAX_MANDATE_LEVEL, mandateReserve, mandateValues, normalizeElixir, thunderTarget } from './mandates';
 import {
   calculateFinalDamage,
+  canTargetTower,
   clamp,
   computeArmorMultiplier,
   computeDerivedHeroStats,
   dist,
   distSq,
+  HAZARD_TICK_SECONDS,
+  hazardTickDamage,
   nextRandom,
   SpatialHashGrid,
 } from './math';
+import { clearQilinGuard, fortifyLimit, protectKongming, qilinLimited } from './protection';
+import { advanceTeammate, createTeammates, damageAlly, teammatesReady } from './teammates';
+import { advanceBossCast, armoredDamage, beginBossCast, finishBossStage, stageDamage } from './bossCast';
+import { advanceTelegraph, beginTelegraph, cancelTelegraph, containsPoint, zoneOf } from './telegraph';
 import {
   AllySummon,
   BeastSpiritId,
+  DamageAction,
   DamageType,
   DifficultyId,
+  EnemyDamageSource,
   EnemyEntity,
   EnemyPolicy,
   FloatingText,
@@ -39,8 +56,10 @@ import {
   HeroId,
   HudSnapshot,
   InputState,
+  KongmingDamageTotal,
   MandateCardId,
   Particle,
+  NpcEntity,
   TowerEntity,
   WildCampDef,
   ZoneId,
@@ -48,6 +67,7 @@ import {
 
 const PARTICLE_POOL_SIZE = 512;
 const FLOATING_TEXT_POOL_SIZE = 128;
+const KONGMING_DAMAGE_WINDOW = 10;
 
 const enemySpatialGrid = new SpatialHashGrid<EnemyEntity>(96);
 const queryScratch: EnemyEntity[] = [];
@@ -112,6 +132,7 @@ export function spawnParticle(
   p.gravity = opts.gravity;
   p.shape = opts.shape;
   p.angle = opts.angle;
+  p.dangerImpact = opts.dangerImpact;
 }
 
 export function spawnBurst(
@@ -124,16 +145,16 @@ export function spawnBurst(
   size = 6,
 ): void {
   for (let i = 0; i < count; i++) {
-    const a = nextRandom(state) * Math.PI * 2;
-    const spd = speed * (0.35 + nextRandom(state) * 0.75);
+    const a = nextRandom(state.effects) * Math.PI * 2;
+    const spd = speed * (0.35 + nextRandom(state.effects) * 0.75);
     spawnParticle(state, {
       x,
       y,
       vx: Math.cos(a) * spd,
       vy: Math.sin(a) * spd - 20,
-      size: size * (0.65 + nextRandom(state) * 0.65),
+      size: size * (0.65 + nextRandom(state.effects) * 0.65),
       color,
-      maxLife: 0.28 + nextRandom(state) * 0.34,
+      maxLife: 0.28 + nextRandom(state.effects) * 0.34,
       gravity: 160,
       shape: i % 3 === 0 ? 'spark' : 'circle',
       angle: a,
@@ -152,7 +173,7 @@ export function spawnFloatingText(
   const ft = state.floatingTexts[state.floatingTextCursor];
   state.floatingTextCursor = (state.floatingTextCursor + 1) % FLOATING_TEXT_POOL_SIZE;
   ft.active = true;
-  ft.x = x + (nextRandom(state) - 0.5) * 24;
+  ft.x = x + (nextRandom(state.effects) - 0.5) * 24;
   ft.y = y - 18;
   ft.vy = isCrit ? -68 : -44;
   ft.text = text;
@@ -183,9 +204,7 @@ export function pushBanner(
 }
 
 function pushSound(state: GameState, type: GameState['soundQueue'][number]['type'], weight = 1): void {
-  if (state.soundQueue.length < 16) {
-    state.soundQueue.push({ type, weight });
-  }
+  queueSound(state, { type, weight });
 }
 
 function nextId(state: GameState, prefix: string): string {
@@ -294,6 +313,7 @@ export function createGameState(options: {
   difficulty: DifficultyId;
   seed?: number;
   bonusGift?: boolean;
+  botCount?: 1 | 2 | 3;
 }): GameState {
   const { heroId, difficulty, seed = 20260808, bonusGift = false } = options;
   const def = HERO_DEFINITIONS[heroId];
@@ -367,6 +387,7 @@ export function createGameState(options: {
   const state: GameState = {
     seed,
     rngState: seed >>> 0,
+    effects: { rngState: (seed ^ 0xa511e9b3) >>> 0 },
     difficulty,
     elapsed: 0,
     timeScale: 1,
@@ -378,13 +399,20 @@ export function createGameState(options: {
     totalWaves: WAVES.length,
     waveState: 'countdown',
     waveTimer: 11,
+    opening: null,
+    openingFeedback: null,
     spawnQueue: [],
     gold: bonusGift ? 1750 : 750,
     wood: bonusGift ? 18 : 8,
     elixir: 5,
     maxElixir: 10,
-    mandateDeck: ['xuanwu_taunt', 'fire_barrels', 'wooden_ox', 'swift_march', 'sky_thunder'],
+    mandateDeck: [...MANDATE_DECK],
     mandateHand: ['xuanwu_taunt', 'fire_barrels', 'wooden_ox'],
+    mandateChoice: 0,
+    mandateVersion: 0,
+    nextCastId: 1,
+    lastTelegraphHits: [],
+    thunderInterrupts: [],
     mandateCds: {
       xuanwu_taunt: 0,
       fire_barrels: 0,
@@ -396,6 +424,7 @@ export function createGameState(options: {
     kills: 0,
     bossesSlain: 0,
     artifactsForged: 0,
+    forgedItemIds: [],
     comboCount: 0,
     comboTimer: 0,
     hero: {
@@ -479,6 +508,7 @@ export function createGameState(options: {
       hp: 8500,
       maxHp: 8500,
       shield: 600,
+      qilinGuard: null,
       armor: 12,
       level: 1,
       fortifyLevel: 0,
@@ -489,12 +519,15 @@ export function createGameState(options: {
       guanluBlessed: false,
       hurtAlertTimer: 0,
     },
+    kongmingDamageHistory: [],
     towers,
-    allies: [],
+    allies: createTeammates(seed, heroId, options.botCount),
     enemies: [],
     projectiles: [],
     hazards: [],
     npcs: NPCS.map((n) => ({ ...n })),
+    npcSession: null,
+    nextNpcSessionId: 1,
     wildRespawns: {},
     quests: {
       quizAnswered: 0,
@@ -507,7 +540,9 @@ export function createGameState(options: {
       zhuqueSlain: false,
       qilinSlain: false,
       turtleEyeDone: false,
-      yadanLetterObtained: false,
+      letter: 'missing',
+      quizOrder: shuffledQuizOrder(seed),
+      quizBandsAnswered: [],
       newCityOpened: false,
       newCityLevel: 0,
       guanluFourBeastsDone: false,
@@ -516,6 +551,7 @@ export function createGameState(options: {
       feiSlain: false,
       baSlain: false,
       waveSkipUsed: false,
+      pendingSkip: null,
     },
     banners: [],
     nextBannerId: 1,
@@ -527,6 +563,14 @@ export function createGameState(options: {
     floatingTexts: createEmptyTextPool(),
     floatingTextCursor: 0,
     soundQueue: [],
+    combatFeedback: {
+      clockMs: 0,
+      nextActionId: 1,
+      nextDamageId: 1,
+      lastNormalSoundMs: -Infinity,
+      pendingContacts: new Map(),
+    },
+    enemyDamageEvents: [],
     outcome: 'playing',
     summary: null,
   };
@@ -552,8 +596,9 @@ export function createGameState(options: {
 }
 
 export function addItemToBags(state: GameState, itemId: string): boolean {
+  if (state.outcome !== 'playing') return false;
   const item = ITEMS[itemId];
-  if (!item) return false;
+  if (!item || itemId === 'yadan_letter') return false;
   // Consumables prefer sub-bag first if active bag is combat bag, else any open slot
   const order: (0 | 1)[] = item.category === 'consumable' ? [1, 0] : [0, 1];
   for (const bIdx of order) {
@@ -617,6 +662,7 @@ export function moveBagItem(
   toBag: 0 | 1,
   toIdx: number,
 ): boolean {
+  if (state.outcome !== 'playing') return false;
   if (fromIdx < 0 || fromIdx >= 6 || toIdx < 0 || toIdx >= 6) return false;
   const temp = state.hero.bags[toBag][toIdx];
   state.hero.bags[toBag][toIdx] = state.hero.bags[fromBag][fromIdx];
@@ -627,6 +673,7 @@ export function moveBagItem(
 }
 
 export function sellBagItem(state: GameState, bagIdx: 0 | 1, slotIdx: number): boolean {
+  if (state.outcome !== 'playing') return false;
   const itemId = state.hero.bags[bagIdx][slotIdx];
   if (!itemId) return false;
   const item = ITEMS[itemId];
@@ -678,6 +725,8 @@ export function useConsumableItem(state: GameState, itemId: string): { ok: boole
     spawnFloatingText(state, state.kongming.x, state.kongming.y, '天盾护阁 · 孔明无敌!', '#38BDF8', true);
     pushSound(state, 'skill', 1.2);
   } else if (effect === 'sun_moon_cleanse') {
+    const silenced = (state.hero.silenceTimer ?? 0) > 0;
+    state.hero.silenceTimer = 0;
     const healHp = Math.round(state.hero.derived.maxHp * 0.45);
     state.hero.hp = Math.min(state.hero.derived.maxHp, state.hero.hp + healHp);
     dealAoeDamage(
@@ -689,8 +738,9 @@ export function useConsumableItem(state: GameState, itemId: string): { ok: boole
       'pure',
       true,
       '#F472B6',
+      { action: beginDamageAction(state, 'item', { ...state.hero, id: itemId, name: item.name }) },
     );
-    spawnFloatingText(state, state.hero.x, state.hero.y, '日月轮净化!', '#F472B6', true);
+    spawnFloatingText(state, state.hero.x, state.hero.y, silenced ? '日月轮 · 沉默解除' : '日月轮', '#F472B6', true);
     pushSound(state, 'skill', 1);
   }
 
@@ -698,8 +748,9 @@ export function useConsumableItem(state: GameState, itemId: string): { ok: boole
 }
 
 export function buyShopItem(state: GameState, itemId: string): { ok: boolean; reason?: string } {
+  if (state.outcome !== 'playing') return { ok: false, reason: '战局已结束' };
   const item = ITEMS[itemId];
-  if (!item) return { ok: false, reason: '未知物品' };
+  if (!item || !SHOP_ITEM_IDS.includes(itemId)) return { ok: false, reason: '军需处不出售此物品' };
   if (item.requiresBlackMarket && !state.quests.turtleEyeDone) {
     return { ok: false, reason: '需先完成【乌龟开眼】开启神秘黑市' };
   }
@@ -716,25 +767,49 @@ export function buyShopItem(state: GameState, itemId: string): { ok: boolean; re
   return { ok: true };
 }
 
+type TomeAttribute = 'str' | 'agi' | 'int';
+type TomeResult = { ok: boolean; reason?: string };
+const tomeRequests = new WeakMap<GameState, Map<string, { attr: TomeAttribute; result: TomeResult }>>();
+
 export function buyAttributeTome(
   state: GameState,
-  attr: 'str' | 'agi' | 'int',
-): { ok: boolean; reason?: string } {
-  const cost = 950;
-  if (state.gold < cost) return { ok: false, reason: `金币不足（需 ${cost} 金）` };
+  attr: TomeAttribute,
+  count: 1 | 5 = 1,
+  requestId?: string,
+): TomeResult {
+  if (state.outcome !== 'playing') return { ok: false, reason: '战局已结束' };
+  if (!['str', 'agi', 'int'].includes(attr) || (count !== 1 && count !== 5)) return { ok: false, reason: '无效的购买请求' };
+  if (count === 5 && !requestId) return { ok: false, reason: '缺少购买请求编号' };
+  let requests = tomeRequests.get(state);
+  if (count === 5 && requestId) {
+    const previous = requests?.get(requestId);
+    if (previous) return previous.attr === attr ? { ...previous.result } : { ok: false, reason: '购买请求编号已被使用' };
+    if (!requests) { requests = new Map(); tomeRequests.set(state, requests); }
+  }
+  const cost = 950 * count;
+  if (state.gold < cost) {
+    const result = { ok: false, reason: `金币不足（需 ${cost} 金）` };
+    if (count === 5 && requestId) requests!.set(requestId, { attr, result });
+    return result;
+  }
   state.gold -= cost;
-  if (attr === 'str') state.hero.bonusStr += 12;
-  if (attr === 'agi') state.hero.bonusAgi += 12;
-  if (attr === 'int') state.hero.bonusInt += 12;
-  recalcHeroStats(state);
-  const label = attr === 'str' ? '力量+12' : attr === 'agi' ? '敏捷+12' : '智力+12';
+  for (let i = 0; i < count; i++) {
+    if (attr === 'str') state.hero.bonusStr += 12;
+    if (attr === 'agi') state.hero.bonusAgi += 12;
+    if (attr === 'int') state.hero.bonusInt += 12;
+    recalcHeroStats(state);
+  }
+  const label = attr === 'str' ? '力量' : attr === 'agi' ? '敏捷' : '智力';
   spawnBurst(state, state.hero.x, state.hero.y, '#FBBF24', 12, 120, 5);
-  spawnFloatingText(state, state.hero.x, state.hero.y, `研读兵书 ${label}`, '#FBBF24', true);
+  spawnFloatingText(state, state.hero.x, state.hero.y, `研读兵书 ${label}+${12 * count}`, '#FBBF24', true);
   pushSound(state, 'level_up', 0.9);
-  return { ok: true };
+  const result = { ok: true };
+  if (count === 5 && requestId) requests!.set(requestId, { attr, result });
+  return result;
 }
 
 export function canForgeRecipe(state: GameState, recipeId: string): { ok: boolean; reason?: string } {
+  if (state.outcome !== 'playing') return { ok: false, reason: '战局已结束' };
   const rec = RECIPES.find((r) => r.id === recipeId);
   if (!rec) return { ok: false, reason: '无此配方' };
   if (rec.heroExclusive && rec.heroExclusive !== state.hero.id) {
@@ -770,6 +845,7 @@ export function forgeRecipe(state: GameState, recipeId: string): { ok: boolean; 
   state.wood -= rec.woodCost;
   addItemToBags(state, rec.resultItemId);
   state.artifactsForged++;
+  state.forgedItemIds.push(rec.resultItemId);
 
   const result = ITEMS[rec.resultItemId];
   state.hitstop = Math.max(state.hitstop, 0.05);
@@ -782,6 +858,7 @@ export function forgeRecipe(state: GameState, recipeId: string): { ok: boolean; 
 }
 
 export function upgradeTower(state: GameState, towerId: string): { ok: boolean; reason?: string } {
+  if (state.outcome !== 'playing') return { ok: false, reason: '战局已结束' };
   const t = state.towers.find((x) => x.id === towerId);
   if (!t) return { ok: false, reason: '防御塔不存在' };
   if (t.level >= t.maxLevel) return { ok: false, reason: '已达最高等级' };
@@ -805,7 +882,11 @@ export function upgradeTower(state: GameState, towerId: string): { ok: boolean; 
 }
 
 export function fortifyKongming(state: GameState): { ok: boolean; reason?: string } {
+  if (state.outcome !== 'playing') return { ok: false, reason: '战局已结束' };
   const nextLvl = state.kongming.fortifyLevel + 1;
+  if (nextLvl > fortifyLimit(state.difficulty, state.hero.id)) {
+    return { ok: false, reason: '修罗加固已达上限' };
+  }
   const goldCost = 600 * nextLvl;
   const woodCost = 10 * nextLvl;
   if (state.gold < goldCost || state.wood < woodCost) {
@@ -818,7 +899,7 @@ export function fortifyKongming(state: GameState): { ok: boolean; reason?: strin
   state.kongming.hp = Math.min(state.kongming.maxHp, state.kongming.hp + 3800);
   state.kongming.armor += 5;
   state.kongming.shield += 1400;
-  state.kongming.reflectPct = Math.min(0.45, state.kongming.reflectPct + 0.05);
+  state.kongming.reflectPct = state.kongming.guanluBlessed ? 0.5 : Math.min(0.45, state.kongming.reflectPct + 0.05);
   spawnBurst(state, state.kongming.x, state.kongming.y, '#34D399', 22, 160, 7);
   spawnFloatingText(state, state.kongming.x, state.kongming.y, `剑阁加固 Lv.${nextLvl}`, '#34D399', true);
   pushSound(state, 'forge', 1.0);
@@ -826,7 +907,8 @@ export function fortifyKongming(state: GameState): { ok: boolean; reason?: strin
 }
 
 export function upgradeMandateLevel(state: GameState): { ok: boolean; reason?: string } {
-  if (state.mandateLevel >= 5) return { ok: false, reason: '军令已满级' };
+  if (state.outcome !== 'playing') return { ok: false, reason: '战局已结束' };
+  if (state.mandateLevel >= MAX_MANDATE_LEVEL) return { ok: false, reason: '军令已满级' };
   const woodCost = 12 * state.mandateLevel;
   if (state.wood < woodCost) return { ok: false, reason: `需要 ${woodCost} 木材` };
   state.wood -= woodCost;
@@ -839,6 +921,7 @@ export function upgradeMandateLevel(state: GameState): { ok: boolean; reason?: s
 export function warpToZone(state: GameState, zone: ZoneId): boolean {
   if (state.hero.dead || state.outcome !== 'playing') return false;
   if (zone === 'jiange' && state.hero.recallCd > 0) return false;
+  closeNpcSession(state);
   const target = ZONE_WARPS[zone];
   spawnBurst(state, state.hero.x, state.hero.y, '#38BDF8', 12, 110, 5);
   state.hero.x = target.x;
@@ -855,44 +938,81 @@ export function warpToZone(state: GameState, zone: ZoneId): boolean {
   return true;
 }
 
-export function callNextWaveEarly(state: GameState): boolean {
-  if (state.waveState !== 'countdown' || state.outcome !== 'playing') return false;
-  const bonus = Math.max(80, Math.round(state.waveTimer * 25));
+function claimEarlyWave(state: GameState, expectedWave: number): number | null {
+  if (!canCallWaveEarly(state, expectedWave)) return null;
+  const bonus = earlyBonus(state.waveTimer);
+  state.waveState = 'spawning';
+  state.waveTimer = 0;
+  return bonus;
+}
+
+function finishEarlyWave(state: GameState, bonus: number): void {
+  buildWaveQueue(state);
   state.gold += bonus;
-  state.waveTimer = 0.05;
   spawnFloatingText(state, state.hero.x, state.hero.y, `提前宣战 +${bonus}金`, '#FDE047', true);
   pushSound(state, 'boss', 0.8);
+}
+
+export function callNextWaveEarly(state: GameState, expectedWave: number): boolean {
+  const bonus = claimEarlyWave(state, expectedWave);
+  if (bonus === null) return false;
+  finishEarlyWave(state, bonus);
   return true;
 }
 
+export function issueOpeningOrder(state: GameState, choice: OpeningChoice, expectedWave: number): { ok: boolean; reason?: string } {
+  if (expectedWave !== 1 || !isOpeningAvailable(state)) return { ok: false, reason: '开局指令已失效' };
+  if (choice === 'tower' && !isOpeningTowerReady(state)) {
+    return { ok: false, reason: '需要 450 金、4 木与仍可作战的一级左箭塔' };
+  }
+
+  const bonus = claimEarlyWave(state, expectedWave);
+  if (bonus === null) return { ok: false, reason: '开局指令已失效' };
+  state.opening = { choice, elapsed: state.elapsed, firstHit: null, towerKills: [] };
+  if (choice === 'hero') issueMoveOrder(state, OPENING_RALLY.x, OPENING_RALLY.y, true);
+  else upgradeTower(state, OPENING_GATE_TOWER);
+  finishEarlyWave(state, bonus);
+  return { ok: true };
+}
+
 export function setTimeScale(state: GameState, scale: 1 | 1.5 | 2): void {
+  if (state.outcome !== 'playing') return;
   state.timeScale = scale;
 }
 
-export function issueMoveOrder(state: GameState, worldX: number, worldY: number): void {
+const HERO_WORLD_INSET = 70;
+
+export function cancelMoveOrder(state: GameState): void {
+  state.hero.targetX = null;
+  state.hero.targetY = null;
+  state.hero.attackTargetId = null;
+}
+
+export function issueMoveOrder(state: GameState, worldX: number, worldY: number, moveOnly = false): void {
   if (state.hero.dead || state.outcome !== 'playing') return;
-  const cx = clamp(worldX, 80, WORLD_WIDTH - 80);
-  const cy = clamp(worldY, 80, WORLD_HEIGHT - 80);
-  // Check if user clicked near a living enemy to target-attack it
-  let clickedEnemy: EnemyEntity | null = null;
-  let bestD = 54;
-  for (const e of state.enemies) {
-    if (e.dying) continue;
-    const d = dist(cx, cy, e.x, e.y);
-    if (d < Math.max(bestD, e.radius + 16)) {
-      bestD = d;
-      clickedEnemy = e;
+  closeNpcSession(state);
+
+  let selected: EnemyEntity | null = null;
+  let selectedDistance = Infinity;
+  const lockedId = state.hero.attackTargetId;
+  if (!moveOnly) {
+    for (const enemy of state.enemies) {
+      if (enemy.dying || enemy.hp <= 0) continue;
+      const distance = dist(worldX, worldY, enemy.x, enemy.y);
+      if (distance >= Math.max(54, enemy.radius + 16)) continue;
+      const winsTie = selected && (
+        enemy.id === lockedId || (selected.id !== lockedId && enemy.id < selected.id)
+      );
+      if (distance < selectedDistance || (distance === selectedDistance && winsTie)) {
+        selected = enemy;
+        selectedDistance = distance;
+      }
     }
   }
-  if (clickedEnemy) {
-    state.hero.attackTargetId = clickedEnemy.id;
-    state.hero.targetX = clickedEnemy.x;
-    state.hero.targetY = clickedEnemy.y;
-  } else {
-    state.hero.attackTargetId = null;
-    state.hero.targetX = cx;
-    state.hero.targetY = cy;
-  }
+
+  state.hero.attackTargetId = selected?.id ?? null;
+  state.hero.targetX = clamp(selected?.x ?? worldX, HERO_WORLD_INSET, WORLD_WIDTH - HERO_WORLD_INSET);
+  state.hero.targetY = clamp(selected?.y ?? worldY, HERO_WORLD_INSET, WORLD_HEIGHT - HERO_WORLD_INSET);
 }
 
 function grantHeroXp(state: GameState, amount: number): void {
@@ -904,8 +1024,10 @@ function grantHeroXp(state: GameState, amount: number): void {
     h.level++;
     h.xpToNext = Math.round(220 + h.level * 135 + h.level * h.level * 12);
     recalcHeroStats(state);
-    h.hp = h.derived.maxHp;
-    h.mp = h.derived.maxMp;
+    if (!h.dead) {
+      h.hp = h.derived.maxHp;
+      h.mp = h.derived.maxMp;
+    }
     spawnBurst(state, h.x, h.y, '#FDE047', 22, 190, 7);
     spawnFloatingText(state, h.x, h.y - 12, `升级 Lv.${h.level}!`, '#FDE047', true);
     pushSound(state, 'level_up', 1.1);
@@ -920,9 +1042,11 @@ export function applyDamageToEnemy(
   piercesMagicImmunity: boolean,
   isCrit = false,
   armorShred = 0,
-  fromHero = true,
+  canLifesteal = true,
+  pendingDeaths?: EnemyEntity[],
+  action?: DamageAction,
 ): number {
-  if (enemy.dying) return 0;
+  if (state.outcome !== 'playing' || enemy.dying || enemy.hp <= 0) return 0;
 
   if (armorShred > 0) {
     enemy.armorShred = Math.min(35, enemy.armorShred + armorShred);
@@ -947,57 +1071,63 @@ export function applyDamageToEnemy(
     return 0;
   }
 
+  if (res.damage === 0) return 0;
+
+  const actualDamage = Math.min(enemy.hp, res.damage);
   enemy.hp -= res.damage;
   enemy.hitFlash = 0.07;
+  const hit = action ?? beginDamageAction(
+    state,
+    'unattributed',
+    { id: 'unknown', name: '未知来源', x: enemy.x, y: enemy.y },
+    isCrit ? 'critical' : 'normal',
+  );
+  const event = recordEnemyDamage(state, enemy, actualDamage, hit);
+  recordOpeningDamage(state, enemy, event);
 
-  if (fromHero && state.hero.derived.lifesteal > 0 && damageType !== 'magic' && !state.hero.dead) {
+  if (canLifesteal && state.hero.derived.lifesteal > 0 && damageType !== 'magic' && !state.hero.dead) {
     const heal = Math.round(res.damage * state.hero.derived.lifesteal);
     if (heal > 0) {
       state.hero.hp = Math.min(state.hero.derived.maxHp, state.hero.hp + heal);
     }
   }
 
-  const color =
-    damageType === 'pure'
-      ? '#38BDF8'
-      : isCrit
-        ? '#FDE047'
-        : damageType === 'magic'
-          ? '#C084FC'
-          : '#FFFFFF';
+  const emphasized = hit.impact !== 'normal';
+  const color = hit.impact === 'critical' ? '#FDE047'
+    : hit.impact === 'heavy' ? '#FBBF24'
+      : damageType === 'pure' ? '#38BDF8'
+        : damageType === 'magic' ? '#C084FC' : '#FFFFFF';
+  const damageLabel = hit.impact === 'critical' ? `暴击 ${res.damage}!`
+    : hit.impact === 'heavy' ? `重击 ${res.damage}!` : `${res.damage}`;
 
-  spawnFloatingText(
-    state,
-    enemy.x,
-    enemy.y,
-    isCrit ? `暴击 ${res.damage}!` : `${res.damage}`,
-    color,
-    isCrit,
-  );
+  spawnFloatingText(state, enemy.x, enemy.y, damageLabel, color, emphasized);
 
-  if (isCrit) {
-    state.hitstop = Math.max(state.hitstop, 0.032);
+  if (emphasized) {
     state.cameraTrauma = Math.min(1, state.cameraTrauma + 0.16);
-    spawnBurst(state, enemy.x, enemy.y, '#FDE047', 14, 195, 6.5);
+    spawnBurst(state, enemy.x, enemy.y, color, 14, 195, 6.5);
     spawnParticle(state, {
       x: enemy.x,
       y: enemy.y,
       vx: 0,
       vy: 0,
       size: 64,
-      color: '#FDE047',
+      color,
       maxLife: 0.24,
       gravity: 0,
       shape: 'ring',
       angle: 0,
     });
-    pushSound(state, 'crit', 1.0);
   } else {
     spawnBurst(state, enemy.x, enemy.y, '#FEF08A', 5, 115, 4.5);
   }
 
   if (enemy.hp <= 0) {
-    handleEnemyDeath(state, enemy);
+    if (pendingDeaths) {
+      enemy.hp = 0;
+      pendingDeaths.push(enemy);
+    } else {
+      handleEnemyDeath(state, enemy, hit.source.kind === 'teammate');
+    }
   }
   return res.damage;
 }
@@ -1011,7 +1141,15 @@ function dealAoeDamage(
   damageType: DamageType,
   piercesMagicImmunity: boolean,
   burstColor: string,
-  extra?: { armorShred?: number; slow?: number; silence?: number; stun?: number; isCrit?: boolean },
+  extra?: {
+    armorShred?: number;
+    slow?: number;
+    silence?: number;
+    stun?: number;
+    thunder?: boolean;
+    action?: DamageAction;
+    pendingDeaths?: EnemyEntity[];
+  },
 ): number {
   spawnBurst(state, x, y, burstColor, 18, 190, 7);
   spawnParticle(state, {
@@ -1027,32 +1165,51 @@ function dealAoeDamage(
     angle: 0,
   });
   let total = 0;
-  for (const e of state.enemies) {
-    if (e.dying) continue;
+  const targets = extra?.pendingDeaths ? [...state.enemies].sort(compareEnemyId) : state.enemies;
+  for (const e of targets) {
+    if (e.dying || e.hp <= 0 || (extra?.thunder && e.isWild)) continue;
     if (distSq(x, y, e.x, e.y) <= (radius + e.radius) * (radius + e.radius)) {
+      const interrupted = extra?.thunder && (e.telegraphTimer > 0 || !!e.bossCast);
       total += applyDamageToEnemy(
         state,
         e,
         rawDamage,
         damageType,
         piercesMagicImmunity,
-        extra?.isCrit ?? false,
+        false,
         extra?.armorShred ?? 0,
         true,
+        extra?.pendingDeaths,
+        extra?.action,
       );
-      if (!e.dying && (!e.magicImmune || piercesMagicImmunity)) {
+      if (interrupted && e.isBoss && e.castId !== undefined && extra.action) {
+        state.thunderInterrupts.push({
+          castId: e.castId,
+          enemyId: e.id,
+          targetName: e.name,
+          actionId: extra.action.id,
+          killed: e.hp <= 0,
+          elapsed: state.elapsed,
+        });
+      }
+      if (e.hp > 0 && (!e.magicImmune || piercesMagicImmunity)) {
         if (extra?.slow) e.slowTimer = Math.max(e.slowTimer, extra.slow);
         if (extra?.silence) e.silenceTimer = Math.max(e.silenceTimer, extra.silence);
         if (extra?.stun) e.stunTimer = Math.max(e.stunTimer, extra.stun);
+        if (interrupted) {
+          cancelTelegraph(e);
+          spawnFloatingText(state, e.x, e.y - 26, '蓄力打断!', '#FDE047', true);
+        }
       }
     }
   }
   return total;
 }
 
-function handleEnemyDeath(state: GameState, enemy: EnemyEntity): void {
+function handleEnemyDeath(state: GameState, enemy: EnemyEntity, teammateKill = false): void {
   if (enemy.dying) return;
   enemy.dying = true;
+  cancelTelegraph(enemy);
   enemy.hp = 0;
   enemy.deathTimer = enemy.isBoss ? 0.55 : 0.3;
 
@@ -1061,18 +1218,21 @@ function handleEnemyDeath(state: GameState, enemy: EnemyEntity): void {
   state.comboTimer = 4.5;
   state.gold += enemy.goldBounty;
   state.wood += enemy.woodBounty;
-  state.elixir = Math.min(state.maxElixir, state.elixir + (enemy.isBoss ? 2.5 : 0.32));
-  state.hero.rage = Math.min(100, state.hero.rage + (enemy.isBoss ? 28 : 4.2));
+  state.elixir = normalizeElixir(Math.min(state.maxElixir, state.elixir + (enemy.isBoss ? 2.5 : 0.32)));
+  if (!teammateKill) state.hero.rage = Math.min(100, state.hero.rage + (enemy.isBoss ? 28 : 4.2));
   grantHeroXp(state, enemy.xpBounty);
 
   // Zhao Yun passive stack every 10 kills
-  if (state.hero.id === 'zhaoyun' && state.kills % 10 === 0) {
-    state.hero.zhaoyunKillStacks = Math.min(60, state.hero.zhaoyunKillStacks + 1);
-    recalcHeroStats(state);
+  if (!teammateKill && state.hero.id === 'zhaoyun') {
+    const botKills = state.allies.reduce((n, a) => n + (a.teammate?.kills ?? 0), 0);
+    if ((state.kills - botKills) % 10 === 0) {
+      state.hero.zhaoyunKillStacks = Math.min(60, state.hero.zhaoyunKillStacks + 1);
+      recalcHeroStats(state);
+    }
   }
 
   // Trigger Musou fever automatically when rage reaches 100
-  if (state.hero.rage >= 100 && state.hero.musouTimer <= 0 && !state.hero.dead) {
+  if (!teammateKill && state.hero.rage >= 100 && state.hero.musouTimer <= 0 && !state.hero.dead) {
     state.hero.rage = 0;
     state.hero.musouTimer = 6.0;
     recalcHeroStats(state);
@@ -1085,27 +1245,29 @@ function handleEnemyDeath(state: GameState, enemy: EnemyEntity): void {
   spawnBurst(state, enemy.x, enemy.y, enemy.isBoss ? '#F5B027' : enemy.color, enemy.isBoss ? 28 : 10, 180, enemy.isBoss ? 8 : 5);
   if (enemy.isBoss) {
     state.bossesSlain++;
-    state.hitstop = Math.max(state.hitstop, 0.065);
+    if (!teammateKill) state.hitstop = Math.max(state.hitstop, 0.065);
     state.cameraTrauma = Math.min(1, state.cameraTrauma + 0.65);
     pushSound(state, 'boss', 1.3);
   } else {
-    pushSound(state, 'hit', 0.6);
+    pushSound(state, 'death', 0.6);
   }
 
   // Drops
   if (enemy.dropItemId && nextRandom(state) <= (enemy.dropChance ?? 1)) {
-    const added = addItemToBags(state, enemy.dropItemId);
+    const isLetter = enemy.dropItemId === 'yadan_letter';
+    const added = isLetter || addItemToBags(state, enemy.dropItemId);
     const item = ITEMS[enemy.dropItemId];
     if (item) {
       if (added) {
         spawnFloatingText(state, enemy.x, enemy.y - 26, `掉落：${item.name}!`, '#FDE047', true);
       } else {
         // Auto-sell overflow if both bags full
-        state.gold += 600;
-        spawnFloatingText(state, enemy.x, enemy.y - 26, `背包已满，折现 +600金`, '#FBBF24', false);
+        const value = enemy.dropItemId === 'beast_pelt' ? 175 : 600;
+        state.gold += value;
+        spawnFloatingText(state, enemy.x, enemy.y - 26, `背包已满，折现 +${value}金`, '#FBBF24', false);
       }
       if (enemy.dropItemId === 'yadan_letter') {
-        state.quests.yadanLetterObtained = true;
+        if (state.quests.letter === 'missing') state.quests.letter = 'carried';
         pushBanner(state, '缴获【雅丹密信】！', '速前往西南新城交给孟达，开启每波资源进贡！', 'gold', 5.0);
       }
     }
@@ -1133,28 +1295,13 @@ function handleEnemyDeath(state: GameState, enemy: EnemyEntity): void {
     }
   }
 
-  // Wave boss skip-wave lucky chance (10%, once per run, before wave 17)
   if (
-    enemy.isBoss &&
-    !enemy.isWild &&
-    !state.quests.waveSkipUsed &&
-    state.wave < state.totalWaves - 1 &&
+    enemy.isBoss && !enemy.isWild && !state.quests.waveSkipUsed &&
+    state.wave + 1 < state.totalWaves && !WAVES[state.wave].boss &&
     nextRandom(state) < 0.1
   ) {
     state.quests.waveSkipUsed = true;
-    const skipped = WAVES[state.wave]; // next wave
-    if (skipped) {
-      state.gold += skipped.rewardGold;
-      state.wood += skipped.rewardWood;
-      state.wave = Math.min(state.totalWaves, state.wave + 1);
-      pushBanner(
-        state,
-        '魏军大乱 · 触发【跳波大捷】！',
-        `直接跳过下一波进攻并全额领取 +${skipped.rewardGold}金 +${skipped.rewardWood}木！`,
-        'purple',
-        5.0,
-      );
-    }
+    state.quests.pendingSkip = state.wave + 1;
   }
 }
 
@@ -1163,6 +1310,7 @@ export function castHeroSkill(state: GameState, skillIdx: 0 | 1 | 2 | 3): { ok: 
   const def = HERO_DEFINITIONS[state.hero.id];
   const skill = def.skills[skillIdx];
   if (skill.isPassive) return { ok: false, reason: '此为被动技能' };
+  if ((state.hero.silenceTimer ?? 0) > 0) return { ok: false, reason: '沉默中' };
   if (state.hero.skillCooldowns[skillIdx] > 0) {
     return { ok: false, reason: `冷却中 ${state.hero.skillCooldowns[skillIdx].toFixed(1)}s` };
   }
@@ -1171,8 +1319,8 @@ export function castHeroSkill(state: GameState, skillIdx: 0 | 1 | 2 | 3): { ok: 
   }
 
   state.hero.mp -= skill.manaCost;
-  const cd = Math.max(1.2, skill.cooldown * (1 - state.hero.derived.cdrPct));
-  state.hero.skillCooldowns[skillIdx] = cd;
+  const minCooldown = state.hero.id === 'jiangwei' && skillIdx === 1 && qilinLimited(state.difficulty) ? 8 : 1.2;
+  state.hero.skillCooldowns[skillIdx] = Math.max(minCooldown, skill.cooldown * (1 - state.hero.derived.cdrPct));
 
   // Jiangwei passive stack on cast
   if (state.hero.id === 'jiangwei') {
@@ -1183,6 +1331,9 @@ export function castHeroSkill(state: GameState, skillIdx: 0 | 1 | 2 | 3): { ok: 
   const h = state.hero;
   const s = h.derived;
   const aimAngle = h.facing;
+  h.attackAnim = Math.max(h.attackAnim, 0.9);
+  const action = beginDamageAction(state, 'hero', h);
+  const heavy = { ...action, impact: 'heavy' } as const;
 
   if (skillIdx === 3) {
     state.hitstop = Math.max(state.hitstop, 0.055);
@@ -1201,6 +1352,7 @@ export function castHeroSkill(state: GameState, skillIdx: 0 | 1 | 2 | 3): { ok: 
       const cy = h.y + Math.sin(aimAngle) * 90;
       dealAoeDamage(state, cx, cy, 155, s.atk * 2.8 + s.str * 5.5, 'physical', true, '#F59E0B', {
         armorShred: 5,
+        action,
       });
       spawnFloatingText(state, h.x, h.y - 24, '武神斩!', '#F59E0B', true);
     } else if (skillIdx === 1) {
@@ -1240,6 +1392,7 @@ export function castHeroSkill(state: GameState, skillIdx: 0 | 1 | 2 | 3): { ok: 
     } else if (skillIdx === 3) {
       // R 横扫八荒
       h.whirlwindTimer = 4.0;
+      h.whirlwindAction = { ...action, source: { ...action.source, kind: 'ongoing', name: skill.name } };
       spawnFloatingText(state, h.x, h.y - 28, '横扫八荒!!', '#EF4444', true);
     }
   } else if (h.id === 'zhaotong' || h.id === 'zhaoyun') {
@@ -1260,7 +1413,7 @@ export function castHeroSkill(state: GameState, skillIdx: 0 | 1 | 2 | 3): { ok: 
         h.id === 'zhaoyun' ? 'pure' : 'physical',
         true,
         '#38BDF8',
-        { armorShred: h.id === 'zhaoyun' ? 8 : 4 },
+        { armorShred: h.id === 'zhaoyun' ? 8 : 4, action },
       );
       spawnFloatingText(state, h.x, h.y - 24, h.id === 'zhaoyun' ? '银龙破阵!' : '七探蛇盘!', '#38BDF8', true);
     } else if (skillIdx === 1) {
@@ -1269,7 +1422,7 @@ export function castHeroSkill(state: GameState, skillIdx: 0 | 1 | 2 | 3): { ok: 
         h.invulnTimer = Math.max(h.invulnTimer, 1.8);
         dealAoeDamage(state, h.x, h.y, 260, s.atk * 4.2 + s.agi * 9, 'pure', true, '#E0F2FE', {
           armorShred: 6,
-          isCrit: true,
+          action: heavy,
         });
         spawnFloatingText(state, h.x, h.y - 24, '七进七出 · 无敌!', '#E0F2FE', true);
       } else {
@@ -1277,6 +1430,7 @@ export function castHeroSkill(state: GameState, skillIdx: 0 | 1 | 2 | 3): { ok: 
         state.projectiles.push({
           id: nextId(state, 'proj'),
           fromPlayer: true,
+          damageAction: action,
           x: h.x,
           y: h.y,
           vx: Math.cos(aimAngle) * 580,
@@ -1306,7 +1460,7 @@ export function castHeroSkill(state: GameState, skillIdx: 0 | 1 | 2 | 3): { ok: 
       dealAoeDamage(state, h.x, h.y, rad, raw, 'pure', true, '#0EA5E9', {
         armorShred: 10,
         stun: h.id === 'zhaoyun' ? 2.2 : 1.0,
-        isCrit: true,
+        action: heavy,
       });
       spawnFloatingText(state, h.x, h.y - 28, h.id === 'zhaoyun' ? '龙魂灭世!!' : '百鸟朝凤!!', '#38BDF8', true);
     }
@@ -1319,6 +1473,7 @@ export function castHeroSkill(state: GameState, skillIdx: 0 | 1 | 2 | 3): { ok: 
         id: nextId(state, 'haz'),
         fromPlayer: true,
         kind: 'bagua_field',
+        damageAction: { ...action, source: { ...action.source, kind: 'ongoing', name: skill.name } },
         x: cx,
         y: cy,
         radius: s.hasExclusive ? 225 : 165,
@@ -1335,8 +1490,7 @@ export function castHeroSkill(state: GameState, skillIdx: 0 | 1 | 2 | 3): { ok: 
       // W 麒麟护佑
       const heal = Math.round((480 + s.int * 14) * s.skillAmp);
       h.hp = Math.min(s.maxHp, h.hp + heal);
-      state.kongming.hp = Math.min(state.kongming.maxHp, state.kongming.hp + Math.round(heal * 1.3));
-      state.kongming.shield += Math.round(heal * 0.8);
+      protectKongming(state.kongming, heal, state.elapsed, state.difficulty);
       spawnBurst(state, h.x, h.y, '#FBBF24', 18, 150, 6);
       spawnBurst(state, state.kongming.x, state.kongming.y, '#FBBF24', 18, 150, 6);
       spawnFloatingText(state, h.x, h.y - 24, `麒麟护佑 +${heal}`, '#FDE047', true);
@@ -1345,7 +1499,7 @@ export function castHeroSkill(state: GameState, skillIdx: 0 | 1 | 2 | 3): { ok: 
       const raw = (s.atk * 3.8 + s.int * 14) * s.skillAmp;
       dealAoeDamage(state, h.x, h.y, s.hasExclusive ? 360 : 270, raw, 'pure', true, '#F59E0B', {
         stun: 1.8,
-        isCrit: true,
+        action: heavy,
       });
       if (s.hasExclusive) {
         state.allies.push({
@@ -1385,7 +1539,7 @@ export function castHeroSkill(state: GameState, skillIdx: 0 | 1 | 2 | 3): { ok: 
       const tx = target ? target.x : h.x + Math.cos(aimAngle) * 180;
       const ty = target ? target.y : h.y + Math.sin(aimAngle) * 180;
       const dmg = (s.atk * 3.2 + s.int * 9) * s.skillAmp;
-      dealAoeDamage(state, tx, ty, 115, dmg, 'pure', true, '#A855F7', { isCrit: true });
+      dealAoeDamage(state, tx, ty, 115, dmg, 'pure', true, '#A855F7', { action: heavy });
       if (target) {
         h.fazhengStealAtk = Math.min(380, Math.round(target.atk * 0.25) + 40);
         h.fazhengStealTimer = 8;
@@ -1398,6 +1552,7 @@ export function castHeroSkill(state: GameState, skillIdx: 0 | 1 | 2 | 3): { ok: 
       dealAoeDamage(state, h.x, h.y, rad, (s.atk * 1.6 + s.int * 5) * s.skillAmp, 'magic', true, '#C084FC', {
         silence: 4.5,
         armorShred: 8,
+        action,
       });
       spawnFloatingText(state, h.x, h.y - 24, '沉默禁域!', '#C084FC', true);
     } else if (skillIdx === 3) {
@@ -1409,7 +1564,7 @@ export function castHeroSkill(state: GameState, skillIdx: 0 | 1 | 2 | 3): { ok: 
       dealAoeDamage(state, tx, ty, 240, dmg, 'pure', true, '#F59E0B', {
         stun: 2.2,
         armorShred: 12,
-        isCrit: true,
+        action: heavy,
       });
       if (s.hasExclusive) {
         h.invulnTimer = Math.max(h.invulnTimer, 3.5);
@@ -1423,26 +1578,40 @@ export function castHeroSkill(state: GameState, skillIdx: 0 | 1 | 2 | 3): { ok: 
   return { ok: true };
 }
 
-export function castMandateCard(state: GameState, handIdx: 0 | 1 | 2): { ok: boolean; reason?: string } {
+export function selectMandateReserve(state: GameState, choice: 0 | 1, expectedVersion: number): boolean {
+  if (state.outcome !== 'playing' || expectedVersion !== state.mandateVersion || (choice !== 0 && choice !== 1)) return false;
+  state.mandateChoice = choice;
+  return true;
+}
+
+export function castMandateCard(
+  state: GameState,
+  handIdx: 0 | 1 | 2,
+  expectedVersion = state.mandateVersion,
+): { ok: boolean; reason?: string } {
   if (state.outcome !== 'playing') return { ok: false, reason: '非实战状态' };
+  if (expectedVersion !== state.mandateVersion) return { ok: false, reason: '手牌已更新' };
   const cardId = state.mandateHand[handIdx];
   const card = MANDATE_CARDS[cardId];
   if (!card) return { ok: false, reason: '无此军令' };
   if (state.mandateCds[cardId] > 0) {
     return { ok: false, reason: `冷却中 ${state.mandateCds[cardId].toFixed(1)}s` };
   }
-  if (state.elixir < card.cost) {
-    return { ok: false, reason: `军令玉珠不足（需 ${card.cost}）` };
+  const elixir = normalizeElixir(state.elixir);
+  if (elixir < card.cost) {
+    return { ok: false, reason: `玉珠不足\n需${card.cost}颗` };
   }
 
-  state.elixir -= card.cost;
-  state.mandateCds[cardId] = card.cooldown;
-  const lvlMult = 1 + (state.mandateLevel - 1) * 0.35;
+  const target = cardId === 'sky_thunder' ? thunderTarget(state) : undefined;
+  if (cardId === 'sky_thunder' && !target) return { ok: false, reason: '范围内无主线敌军' };
+  const reserve = mandateReserve(state.mandateHand, state.mandateDeck);
+  const values = mandateValues(state.mandateLevel, state.wave, state.hero.derived.atk);
 
-  // Cycle card from deck like Clash Royale
-  const inHand = new Set(state.mandateHand);
-  const nextCard = state.mandateDeck.find((c) => !inHand.has(c)) ?? cardId;
-  state.mandateHand[handIdx] = nextCard;
+  state.elixir = Math.max(0, normalizeElixir(elixir - card.cost));
+  state.mandateCds[cardId] = card.cooldown;
+  state.mandateHand[handIdx] = reserve[state.mandateChoice];
+  state.mandateChoice = 0;
+  state.mandateVersion++;
 
   state.cameraTrauma = Math.min(1, state.cameraTrauma + 0.32);
   pushSound(state, 'card', 1.1);
@@ -1458,15 +1627,15 @@ export function castMandateCard(state: GameState, handIdx: 0 | 1 | 2): { ok: boo
       y: sy,
       vx: 0,
       vy: 0,
-      hp: Math.round(4500 * lvlMult + state.wave * 550),
-      maxHp: Math.round(4500 * lvlMult + state.wave * 550),
-      atk: Math.round(140 * lvlMult + state.wave * 24),
+      hp: values.xuanwuHp,
+      maxHp: values.xuanwuHp,
+      atk: values.xuanwuAtk,
       armor: 26,
       range: 96,
       speed: 145,
       attackTimer: 0.2,
-      ttl: 11,
-      maxTtl: 11,
+      ttl: values.xuanwuSeconds,
+      maxTtl: values.xuanwuSeconds,
       tauntRadius: 280,
       reflectPct: 0.45,
       magicImmune: true,
@@ -1501,12 +1670,13 @@ export function castMandateCard(state: GameState, handIdx: 0 | 1 | 2): { ok: boo
       id: nextId(state, 'fire'),
       fromPlayer: true,
       kind: 'fire_oil',
+      damageAction: beginDamageAction(state, 'ongoing', { id: cardId, name: card.name, x: fx, y: fy }),
       x: fx,
       y: fy,
       radius: 175,
-      ttl: 5.5,
-      maxTtl: 5.5,
-      dps: Math.round((260 + state.wave * 85) * lvlMult),
+      ttl: values.fireSeconds,
+      maxTtl: values.fireSeconds,
+      dps: values.fireDps,
       tickTimer: 0,
       color: '#EF4444',
       piercesMagicImmunity: true,
@@ -1527,12 +1697,12 @@ export function castMandateCard(state: GameState, handIdx: 0 | 1 | 2): { ok: boo
     });
     spawnFloatingText(state, fx, fy - 20, '军令·八阵火油!', '#FB923C', true);
   } else if (cardId === 'wooden_ox') {
-    const kHeal = Math.round(state.kongming.maxHp * 0.25);
+    const kHeal = Math.round(state.kongming.maxHp * values.healRate);
     state.kongming.hp = Math.min(state.kongming.maxHp, state.kongming.hp + kHeal);
     for (const t of state.towers) {
-      t.hp = Math.min(t.maxHp, t.hp + Math.round(t.maxHp * 0.35));
+      t.hp = Math.min(t.maxHp, t.hp + Math.round(t.maxHp * values.repairRate));
     }
-    const goldBonus = Math.round(450 * lvlMult);
+    const goldBonus = values.oxGold;
     state.gold += goldBonus;
     spawnBurst(state, state.kongming.x, state.kongming.y, '#FDE047', 24, 170, 7);
     spawnParticle(state, {
@@ -1549,7 +1719,7 @@ export function castMandateCard(state: GameState, handIdx: 0 | 1 | 2): { ok: boo
     });
     spawnFloatingText(state, state.kongming.x, state.kongming.y - 24, `木牛流马 +${goldBonus}金 修城!`, '#FDE047', true);
   } else if (cardId === 'swift_march') {
-    state.hero.hasteTimer = Math.max(state.hero.hasteTimer, 6.5);
+    state.hero.hasteTimer = Math.max(state.hero.hasteTimer, values.hasteSeconds);
     recalcHeroStats(state);
     spawnBurst(state, state.hero.x, state.hero.y, '#34D399', 22, 180, 6.5);
     spawnParticle(state, {
@@ -1565,65 +1735,77 @@ export function castMandateCard(state: GameState, handIdx: 0 | 1 | 2): { ok: boo
       angle: 0,
     });
     spawnFloatingText(state, state.hero.x, state.hero.y - 24, '奇门疾行 · 攻速狂飙!', '#34D399', true);
-  } else if (cardId === 'sky_thunder') {
-    const target =
-      findNearestEnemy(state, state.kongming.x, state.kongming.y, 900) ??
-      findNearestEnemy(state, state.hero.x, state.hero.y, 650);
-    const tx = target ? target.x : state.hero.x;
-    const ty = target ? target.y : state.hero.y;
-    const dmg = Math.round((950 + state.wave * 320 + state.hero.derived.atk * 3.2) * lvlMult);
-    dealAoeDamage(state, tx, ty, 210, dmg, 'pure', true, '#8B5CF6', {
-      stun: 1.8,
-      isCrit: true,
+  } else if (target) {
+    const { x: tx, y: ty } = target;
+    dealAoeDamage(state, tx, ty, 210, values.thunderDamage, 'pure', true, '#8B5CF6', {
+      stun: values.thunderStun,
+      thunder: true,
+      action: beginDamageAction(state, 'card', { id: cardId, name: card.name, x: tx, y: ty }, 'heavy'),
     });
-    // Interrupt active boss telegraph in blast radius
-    for (const e of state.enemies) {
-      if (!e.dying && dist(tx, ty, e.x, e.y) <= 230 && e.telegraphTimer > 0) {
-        e.telegraphTimer = 0;
-        spawnFloatingText(state, e.x, e.y - 26, '蓄力打断!', '#FDE047', true);
-      }
-    }
     spawnFloatingText(state, tx, ty - 28, '军令·天雷神罚!', '#C084FC', true);
   }
 
   return { ok: true };
 }
 
-export function answerVillageQuiz(
-  state: GameState,
-  questionIdx: number,
-  choiceIdx: number,
-): { ok: boolean; correct: boolean; message: string } {
-  if (state.quests.quizAnswered >= state.quests.quizMax) {
-    return { ok: false, correct: false, message: '村长今天的考题已全部答完！' };
+function shuffledQuizOrder(seed: number): number[] {
+  let rng = (seed ^ 0x9e3779b9) >>> 0;
+  const order = QUIZ_QUESTIONS.map((_, i) => i);
+  for (let i = order.length - 1; i > 0; i--) {
+    rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0;
+    const j = rng % (i + 1);
+    [order[i], order[j]] = [order[j], order[i]];
   }
-  const q = QUIZ_QUESTIONS[questionIdx % QUIZ_QUESTIONS.length];
+  return order;
+}
+
+function quizBand(wave: number): number {
+  return wave <= 3 ? 0 : wave <= 6 ? 1 : 2;
+}
+
+export function currentVillageQuestion(state: Pick<GameState, 'wave' | 'quests'>): number | null {
+  const band = quizBand(state.wave);
+  return state.quests.quizBandsAnswered.includes(band) ? null : state.quests.quizOrder[band];
+}
+
+export function validNpcSession(state: GameState, id: number | undefined, npcId?: NpcEntity['id']): boolean {
+  const session = state.npcSession;
+  const npc = state.npcs.find((n) => n.id === session?.npcId);
+  const valid = !!session && session.id === id && (!npcId || session.npcId === npcId) && !!npc &&
+    state.outcome === 'playing' && !state.hero.dead && state.hero.hp > 0 && state.kongming.hp > 0 &&
+    state.hero.x === session.x && state.hero.y === session.y && dist(state.hero.x, state.hero.y, npc.x, npc.y) < 135;
+  if (!valid && session && session.id === id) state.npcSession = null;
+  return valid;
+}
+
+export function openNpcSession(state: GameState, npcId: NpcEntity['id']): number | null {
+  const npc = state.npcs.find((n) => n.id === npcId);
+  if (!npc || state.outcome !== 'playing' || state.hero.dead || state.hero.hp <= 0 || state.kongming.hp <= 0 || dist(state.hero.x, state.hero.y, npc.x, npc.y) >= 135) return null;
+  const id = state.nextNpcSessionId++;
+  state.npcSession = { id, npcId, x: state.hero.x, y: state.hero.y };
+  return id;
+}
+
+export function closeNpcSession(state: GameState): void { state.npcSession = null; }
+
+export function answerVillageQuiz(state: GameState, questionIdx: number, choiceIdx: number, sessionId?: number): { ok: boolean; correct: boolean; message: string } {
+  const expected = currentVillageQuestion(state);
+  if (!validNpcSession(state, sessionId, 'village_chief') || expected === null || questionIdx !== expected || !Number.isInteger(choiceIdx) || choiceIdx < 0 || choiceIdx >= QUIZ_QUESTIONS[expected].options.length) {
+    return { ok: false, correct: false, message: '对话或题目已失效，请重新靠近村长。' };
+  }
+  const q = QUIZ_QUESTIONS[expected];
+  state.quests.quizBandsAnswered.push(quizBand(state.wave));
   state.quests.quizAnswered++;
   if (choiceIdx === q.correctIdx) {
     state.quests.quizCorrect++;
-    const reward = 1000;
-    state.gold += reward;
-    spawnFloatingText(state, state.hero.x, state.hero.y, `答题正确 +${reward}金!`, '#FDE047', true);
-    pushSound(state, 'gold', 1.1);
-    return { ok: true, correct: true, message: `村长赞不绝口！赏赐 ${reward} 金币！` };
-  } else {
-    // Classic Warcraft III 守卫剑阁 gag: teleport hero to corner, Kongming +all stats!
-    state.hero.x = 180;
-    state.hero.y = 210;
-    state.kongming.maxHp += 1200;
-    state.kongming.hp += 1200;
-    state.kongming.armor += 3;
-    spawnFloatingText(state, state.kongming.x, state.kongming.y, '孔明感悟 +1200血 +3甲!', '#34D399', true);
-    pushSound(state, 'skill', 0.9);
-    return {
-      ok: true,
-      correct: false,
-      message: '答错了！村长一脚把你踢到村角罚站，但诸葛亮灵光乍现（生命+1200、护甲+3）！',
-    };
+    state.gold += 400;
+    return { ok: true, correct: true, message: '回答正确，获得 400 金！' };
   }
+  return { ok: true, correct: false, message: `回答错误。正确答案：${q.options[q.correctIdx]}。${q.tip}` };
 }
 
-export function turnInHunterPelts(state: GameState): { ok: boolean; message: string } {
+export function turnInHunterPelts(state: GameState, sessionId?: number): { ok: boolean; message: string } {
+  if (!validNpcSession(state, sessionId, 'hunter')) return { ok: false, message: '请靠近猎户重新对话。' };
   const count = countItemInBags(state, 'beast_pelt');
   if (count <= 0) {
     return { ok: false, message: '背包暂无【猛兽兽皮】，请先击杀西翼的野猪或猛虎！' };
@@ -1639,15 +1821,15 @@ export function turnInHunterPelts(state: GameState): { ok: boolean; message: str
   return { ok: true, message: `交付 ${count} 张兽皮，猎户爽快付给你 ${gold} 金 + ${wood} 木！` };
 }
 
-export function triggerTurtleEye(state: GameState): { ok: boolean; message: string } {
+export function triggerTurtleEye(state: GameState, sessionId?: number): { ok: boolean; message: string } {
+  if (!validNpcSession(state, sessionId, 'village_chief')) return { ok: false, message: '请靠近村长重新对话。' };
   if (state.quests.turtleEyeDone) {
     return { ok: false, message: '【乌龟开眼】已完成，神秘黑市已全面营业！' };
   }
-  const hasXuanwu = countItemInBags(state, 'xuanwu_armor') > 0 || state.quests.xuanwuSlain;
-  if (!state.quests.baihuSlain || !hasXuanwu) {
+  if (!state.quests.baihuSlain || !state.quests.xuanwuSlain) {
     return {
       ok: false,
-      message: '需先击杀东翼【白虎】与【玄武】并持有玄武重甲，方能触发乌龟开眼！',
+      message: '需先击杀东翼【白虎】与【玄武】，方能触发乌龟开眼！',
     };
   }
   state.quests.turtleEyeDone = true;
@@ -1658,12 +1840,14 @@ export function triggerTurtleEye(state: GameState): { ok: boolean; message: stri
   return { ok: true, message: '玄武金光冲霄！神秘黑市正式营业，并获赠 1200 金 + 12 木！' };
 }
 
-export function deliverMengdaLetter(state: GameState): { ok: boolean; message: string } {
+export function deliverMengdaLetter(state: GameState, sessionId?: number): { ok: boolean; message: string } {
+  if (!validNpcSession(state, sessionId, 'mengda')) return { ok: false, message: '请靠近孟达重新对话。' };
   if (!state.quests.newCityOpened) {
-    if (countItemInBags(state, 'yadan_letter') <= 0) {
+    if (state.quests.letter !== 'carried') {
       return { ok: false, message: '需击败第 8 波【雅丹丞相】夺取密信，方可开启孟达新城！' };
     }
-    consumeItemFromBags(state, 'yadan_letter', 1);
+    closeNpcSession(state);
+    state.quests.letter = 'delivered';
     state.quests.newCityOpened = true;
     state.quests.newCityLevel = 1;
     state.gold += 1500;
@@ -1671,25 +1855,27 @@ export function deliverMengdaLetter(state: GameState): { ok: boolean; message: s
     state.kongming.maxHp += 3500;
     state.kongming.hp += 3500;
     state.kongming.armor += 6;
-    pushBanner(state, '孟达归心 · 新城大开！', '此后每波自动进贡 1500 金 + 15 木，孔明三围大幅强化！', 'gold', 5.0);
+    pushBanner(state, '孟达归心 · 新城大开！', '每实守一波每级进贡 1200 金 + 12 木，孔明生命和护甲已提升。', 'gold', 5.0);
     pushSound(state, 'forge', 1.2);
     return { ok: true, message: '孟达率新城来投！每波自动发放金木进贡，孔明大幅强化！' };
   }
 
-  // Upgrade New City
+  return { ok: false, message: '密信已呈交。' };
+}
+
+export function upgradeMengdaCity(state: GameState, sessionId?: number): { ok: boolean; message: string } {
+  if (!validNpcSession(state, sessionId, 'mengda') || !state.quests.newCityOpened) return { ok: false, message: '请先靠近孟达呈交密信。' };
   const lvl = state.quests.newCityLevel;
   if (lvl >= 3) return { ok: false, message: '新城城防已达顶峰！' };
   const gCost = 1800 * lvl;
   const wCost = 16 * lvl;
   if (state.gold < gCost || state.wood < wCost) {
-    return { ok: false, reason: undefined, message: `扩建新城需 ${gCost} 金 + ${wCost} 木` } as {
-      ok: boolean;
-      message: string;
-    };
+    return { ok: false, message: `扩建新城需 ${gCost} 金 + ${wCost} 木` };
   }
   state.gold -= gCost;
   state.wood -= wCost;
   state.quests.newCityLevel++;
+  closeNpcSession(state);
   state.kongming.maxHp += 4000;
   state.kongming.hp += 4000;
   state.kongming.armor += 5;
@@ -1697,11 +1883,12 @@ export function deliverMengdaLetter(state: GameState): { ok: boolean; message: s
   return { ok: true, message: `新城升至 Lv.${state.quests.newCityLevel}！每波进贡暴涨，孔明血甲再登高峰！` };
 }
 
-export function interactGuanlu(state: GameState, action: 'four_beasts' | 'demon_god'): { ok: boolean; message: string } {
+export function interactGuanlu(state: GameState, action: 'four_beasts' | 'demon_god', sessionId?: number): { ok: boolean; message: string } {
+  if (!validNpcSession(state, sessionId, 'guanlu')) return { ok: false, message: '请靠近管辂重新对话。' };
   if (action === 'four_beasts') {
     if (state.quests.guanluFourBeastsDone) return { ok: false, message: '四象秘术已赐福完毕！' };
     if (!state.hero.derived.hasFourBeastsSet) {
-      return { ok: false, message: '需在主包穿戴至少 3 件四圣兽装备或【四象圣灵戒】！' };
+      return { ok: false, message: '需在当前启用的背包中穿戴至少 3 件四圣兽装备或【四象圣灵戒】！' };
     }
     state.quests.guanluFourBeastsDone = true;
     state.hero.bonusStr += 40;
@@ -1723,7 +1910,7 @@ export function interactGuanlu(state: GameState, action: 'four_beasts' | 'demon_
   state.kongming.hp = state.kongming.maxHp;
   state.kongming.armor += 25;
   state.kongming.reflectPct = 0.5;
-  pushBanner(state, '天命神算 · 孔明三围暴涨 300%！', '诸葛亮获得金刚护体与 50% 强力反伤光环！', 'gold', 5.5);
+  pushBanner(state, '天命神算 · 孔明生命上限提升至 2.5 倍！', '诸葛亮获得金刚护体与 50% 强力反伤光环！', 'gold', 5.5);
   pushSound(state, 'ultimate', 1.4);
   return { ok: true, message: '紫微星降！诸葛亮血量暴涨、护甲+25并觉醒 50% 反伤神光！' };
 }
@@ -1761,6 +1948,15 @@ function buildWaveQueue(state: GameState): void {
     });
   }
 
+  // A pair of leading archers can kite every melee hero outside the opening rally.
+  // Preserve the draw count and composition unless the whole wave rolled archers.
+  const queue = state.spawnQueue;
+  if (state.wave === 1 && queue[0]?.kind === 'ranged_kiter' && queue[1]?.kind === 'ranged_kiter') {
+    const front = queue.find(entry => entry.kind === 'shield_front');
+    if (front) front.kind = 'ranged_kiter';
+    queue[1].kind = 'shield_front';
+  }
+
   // Assassins flank mid-wave
   const totalAssassins = waveDef.assassinCount * diff.assassinMult;
   for (let i = 0; i < totalAssassins; i++) {
@@ -1780,10 +1976,13 @@ function buildWaveQueue(state: GameState): void {
   }
 
   state.waveState = 'spawning';
+  const healCap = mysticHealingLimit(state);
   pushBanner(
     state,
     `第 ${waveDef.wave} 波 · ${waveDef.name}`,
-    waveDef.subtitle,
+    healCap !== null
+      ? `优先斩杀妖道 · 每敌累计受疗上限${healCap}%，耗尽标「疗尽」`
+      : waveDef.subtitle,
     waveDef.boss ? 'crimson' : waveDef.assassinCount > 0 ? 'purple' : 'gold',
     4.2,
   );
@@ -1801,6 +2000,7 @@ function spawnWaveUnit(
     const b = waveDef.boss;
     const enemy: EnemyEntity = {
       id: nextId(state, 'boss'),
+      spawnedAt: state.elapsed,
       templateId: b.id,
       name: b.name,
       policy: 'boss_epic',
@@ -1852,6 +2052,7 @@ function spawnWaveUnit(
       homeY: 150,
     };
     state.enemies.push(enemy);
+    enemySpatialGrid.insert(enemy);
     return;
   }
 
@@ -1908,6 +2109,9 @@ function spawnWaveUnit(
     pushSound(state, 'alarm', 1.1);
   }
 
+  const variant = state.difficulty === 'standard' ? waveDef.standardCreeps :
+    state.difficulty === 'hell' ? waveDef.hellCreeps : undefined;
+  const maxHp = Math.round((variant?.hp ?? waveDef.creepHp) * hpMult * diff.enemyHpMult);
   const enemy: EnemyEntity = {
     id: nextId(state, 'mob'),
     templateId: policy,
@@ -1918,9 +2122,9 @@ function spawnWaveUnit(
     vx: 0,
     vy: 0,
     radius: policy === 'cavalry_charger' ? 20 : 16,
-    hp: Math.round(waveDef.creepHp * hpMult * diff.enemyHpMult),
-    maxHp: Math.round(waveDef.creepHp * hpMult * diff.enemyHpMult),
-    atk: Math.round(waveDef.creepAtk * atkMult * diff.enemyAtkMult),
+    hp: maxHp,
+    maxHp,
+    atk: Math.round((variant?.atk ?? waveDef.creepAtk) * atkMult * diff.enemyAtkMult),
     baseArmor: waveDef.creepArmor,
     armorShred: 0,
     speed: waveDef.creepSpeed * spdMult,
@@ -1947,7 +2151,7 @@ function spawnWaveUnit(
     silenceTimer: 0,
     stunTimer: 0,
     skillTimer: 4.5,
-    skillInterval: policy === 'mystic_support' ? 5.5 : policy === 'cavalry_charger' ? 6.5 : 99,
+    skillInterval: policy === 'mystic_support' ? MYSTIC_HEAL.interval : policy === 'cavalry_charger' ? 6.5 : 99,
     skillType: policy === 'mystic_support' ? 'heal_ally' : policy === 'cavalry_charger' ? 'charge' : undefined,
     telegraphTimer: 0,
     telegraphMax: 0.55,
@@ -1960,30 +2164,50 @@ function spawnWaveUnit(
     homeY: startPt.y,
   };
   state.enemies.push(enemy);
+  enemySpatialGrid.insert(enemy);
 }
 
 function hurtHero(state: GameState, rawDmg: number, attacker?: EnemyEntity): void {
   const h = state.hero;
   if (h.dead || h.invulnTimer > 0) return;
 
-  const mult = computeArmorMultiplier(h.derived.armor);
-  const dmg = Math.max(1, Math.round(rawDmg * mult));
-  h.hp -= dmg;
-  h.hitFlash = 0.08;
-  state.cameraTrauma = Math.min(1, state.cameraTrauma + 0.14);
+  const damage = applyHeroHit(state, armoredDamage(rawDmg, h.derived.armor));
+  resolveHeroHits(state, damage, attacker);
+}
 
-  // Fa Zheng passive E: 扭转乾坤 when below 28% HP
+function applyHeroHit(state: GameState, damage: number): number {
+  const h = state.hero;
+  const dmg = Math.min(h.hp, damage);
+  h.hp -= dmg;
+  if (dmg > 0) {
+    h.hitFlash = 0.08;
+    state.cameraTrauma = Math.min(1, state.cameraTrauma + 0.14);
+  }
+  return dmg;
+}
+
+function resolveHeroHits(
+  state: GameState,
+  largestHit: number,
+  attacker?: EnemyEntity,
+  pendingDeaths?: EnemyEntity[],
+): void {
+  if (largestHit <= 0) return;
+  const h = state.hero;
   if (h.id === 'fazheng' && h.hp > 0 && h.hp / h.derived.maxHp < 0.28 && h.fazhengReversalCd <= 0) {
     h.fazhengReversalCd = 18;
     h.hp = Math.min(h.derived.maxHp, h.hp + Math.round(h.derived.maxHp * 0.28));
-    dealAoeDamage(state, h.x, h.y, 230, dmg * 4 + h.derived.int * 10, 'pure', true, '#E879F9', {
+    dealAoeDamage(state, h.x, h.y, 230, largestHit * 4 + h.derived.int * 10, 'pure', true, '#E879F9', {
       stun: 1.4,
+      action: beginDamageAction(state, 'reflect', h),
+      pendingDeaths,
     });
     spawnFloatingText(state, h.x, h.y - 26, '扭转乾坤!', '#E879F9', true);
     pushSound(state, 'skill', 1.1);
   }
 
   if (h.hp <= 0) {
+    h.silenceTimer = 0;
     // Auto-trigger Revive Ankh in either bag!
     const ankhCd = h.consumableCds['revive_ankh'] ?? 0;
     if (countItemInBags(state, 'revive_ankh') > 0 && ankhCd <= 0) {
@@ -1998,6 +2222,7 @@ function hurtHero(state: GameState, rawDmg: number, attacker?: EnemyEntity): voi
     }
 
     h.hp = 0;
+    closeNpcSession(state);
     h.dead = true;
     h.respawnTimer =
       state.difficulty === 'casual' ? 4 : clamp(5 + Math.floor(state.wave * 0.4), 5, 12);
@@ -2009,40 +2234,89 @@ function hurtHero(state: GameState, rawDmg: number, attacker?: EnemyEntity): voi
   }
 }
 
-function hurtKongming(state: GameState, rawDmg: number, attacker?: EnemyEntity): void {
+function hurtKongming(
+  state: GameState,
+  rawDmg: number,
+  attacker?: EnemyEntity,
+  source?: EnemyDamageSource,
+): void {
   const k = state.kongming;
-  if (k.invulnTimer > 0 || state.outcome !== 'playing') return;
+  if (k.hp <= 0 || k.invulnTimer > 0 || state.outcome !== 'playing') return;
+  applyKongmingHit(state, armoredDamage(rawDmg, k.armor), source ?? attacker);
+  reflectKongmingHit(state, Math.round(rawDmg * k.reflectPct), attacker);
+  if (k.hp <= 0) finalizeOutcome(state, 'defeat');
+}
 
-  const mult = computeArmorMultiplier(k.armor);
-  let dmg = Math.max(1, Math.round(rawDmg * mult));
-
-  if (k.shield > 0) {
-    const absorbed = Math.min(k.shield, dmg);
-    k.shield -= absorbed;
-    dmg -= absorbed;
+function applyKongmingHit(state: GameState, damage: number, source?: EnemyDamageSource): void {
+  const k = state.kongming;
+  const shieldDamage = Math.min(k.shield, damage);
+  const hpDamage = Math.min(k.hp, damage - shieldDamage);
+  if (k.qilinGuard) {
+    k.qilinGuard.remaining = Math.max(0, k.qilinGuard.remaining - shieldDamage);
+    if (!k.qilinGuard.remaining) k.qilinGuard = null;
   }
+  k.shield -= shieldDamage;
+  k.hp -= hpDamage;
 
-  if (dmg > 0) {
-    k.hp -= dmg;
+  if (hpDamage > 0) {
     k.hitFlash = 0.09;
     k.hurtAlertTimer = 2.5;
-    spawnFloatingText(state, k.x, k.y - 24, `孔明 -${dmg}`, '#F87171', false);
+    spawnFloatingText(state, k.x, k.y - 24, `孔明 -${hpDamage}`, '#F87171', false);
   }
 
-  // Reflect damage back to attacker
-  if (attacker && !attacker.dying && k.reflectPct > 0) {
-    applyDamageToEnemy(state, attacker, Math.round(rawDmg * k.reflectPct), 'pure', true, false, 0, false);
+  if (hpDamage + shieldDamage > 0) {
+    const history = state.kongmingDamageHistory;
+    const firstRecent = history.findIndex((event) => event.elapsed >= state.elapsed - KONGMING_DAMAGE_WINDOW);
+    history.splice(0, firstRecent === -1 ? history.length : firstRecent);
+    history.push({
+      elapsed: state.elapsed,
+      source: source ? { id: source.id, name: source.name } : null,
+      hpDamage,
+      shieldDamage,
+    });
+  }
+}
+
+function reflectKongmingHit(
+  state: GameState,
+  damage: number,
+  attacker?: EnemyEntity,
+  pendingDeaths?: EnemyEntity[],
+): void {
+  if (attacker && !attacker.dying && attacker.hp > 0 && damage > 0) {
+    const action = beginDamageAction(state, 'reflect', { ...state.kongming, id: 'kongming', name: '诸葛亮' });
+    applyDamageToEnemy(state, attacker, damage, 'pure', true, false, 0, false, pendingDeaths, action);
+  }
+}
+
+function getKongmingTopDamageSource(state: GameState): KongmingDamageTotal | null {
+  const totals = new Map<string | null, KongmingDamageTotal>();
+  for (const event of state.kongmingDamageHistory) {
+    if (event.elapsed < state.elapsed - KONGMING_DAMAGE_WINDOW) continue;
+    const key = event.source?.id ?? null;
+    const total = totals.get(key) ?? { source: event.source, hpDamage: 0, shieldDamage: 0 };
+    total.hpDamage += event.hpDamage;
+    total.shieldDamage += event.shieldDamage;
+    totals.set(key, total);
   }
 
-  if (k.hp <= 0) {
-    k.hp = 0;
-    finalizeOutcome(state, 'defeat');
+  let top: KongmingDamageTotal | null = null;
+  for (const total of totals.values()) {
+    const damage = total.hpDamage + total.shieldDamage;
+    const topDamage = top ? top.hpDamage + top.shieldDamage : 0;
+    if (damage > topDamage || (damage === topDamage && (total.source?.id ?? '') < (top?.source?.id ?? ''))) {
+      top = total;
+    }
   }
+  return top;
 }
 
 function finalizeOutcome(state: GameState, outcome: 'victory' | 'defeat'): void {
   if (state.outcome !== 'playing') return;
   state.outcome = outcome;
+  for (const enemy of state.enemies) {
+    if (enemy.bossCast) cancelTelegraph(enemy);
+  }
   const kPct = Math.round((state.kongming.hp / state.kongming.maxHp) * 100);
   const diffBonus = state.difficulty === 'hell' ? 1.6 : state.difficulty === 'standard' ? 1.2 : 1.0;
   const score = Math.round(
@@ -2065,6 +2339,7 @@ function finalizeOutcome(state: GameState, outcome: 'victory' | 'defeat'): void 
     bossesSlain: state.bossesSlain,
     elapsedSeconds: Math.round(state.elapsed),
     kongmingHpPct: kPct,
+    kongmingTopDamageSource: getKongmingTopDamageSource(state),
     score,
     artifactsForged: state.artifactsForged,
     beastsTamed: state.hero.spirits.length,
@@ -2074,6 +2349,15 @@ function finalizeOutcome(state: GameState, outcome: 'victory' | 'defeat'): void 
 
 /** Main pure fixed-step simulation tick */
 export function stepSimulation(state: GameState, input: InputState, rawDt: number): void {
+  state.combatFeedback.clockMs += rawDt * 1000;
+  advanceSimulation(state, input, rawDt);
+  const guard = state.kongming.qilinGuard;
+  if (guard && state.elapsed + 1e-9 >= guard.expiresAt) clearQilinGuard(state.kongming);
+  finishCombatFeedbackFrame(state);
+}
+
+function advanceSimulation(state: GameState, input: InputState, rawDt: number): void {
+  if (state.npcSession && (input.up || input.down || input.left || input.right)) closeNpcSession(state);
   const dt = Math.min(rawDt, 0.05);
 
   // Real-time visual decays always tick even during hitstop
@@ -2111,7 +2395,7 @@ export function stepSimulation(state: GameState, input: InputState, rawDt: numbe
   if (state.outcome !== 'playing') return;
 
   if (state.hitstop > 0) {
-    state.hitstop = Math.max(0, state.hitstop - dt);
+    state.hitstop = state.hitstop > dt + 1e-9 ? state.hitstop - dt : 0;
     return;
   }
 
@@ -2119,7 +2403,7 @@ export function stepSimulation(state: GameState, input: InputState, rawDt: numbe
   state.elapsed += simDt;
 
   // Global timers
-  state.elixir = Math.min(state.maxElixir, state.elixir + simDt * 0.36);
+  state.elixir = normalizeElixir(Math.min(state.maxElixir, state.elixir + simDt * 0.36));
   state.assassinAlertTimer = Math.max(0, state.assassinAlertTimer - simDt);
   state.kongming.hurtAlertTimer = Math.max(0, state.kongming.hurtAlertTimer - simDt);
   state.kongming.invulnTimer = Math.max(0, state.kongming.invulnTimer - simDt);
@@ -2144,14 +2428,11 @@ export function stepSimulation(state: GameState, input: InputState, rawDt: numbe
     }
   }
 
-  // Build spatial hash for active enemies
-  enemySpatialGrid.clear();
-  for (const e of state.enemies) {
-    if (!e.dying) enemySpatialGrid.insert(e);
-  }
+  refreshEnemyGrid(state);
 
   // 1. Update Hero
   updateHero(state, input, simDt);
+  if (state.npcSession) validNpcSession(state, state.npcSession.id);
 
   // 2. Update Wave Spawner & Progression
   updateWaveSystem(state, simDt);
@@ -2164,9 +2445,12 @@ export function stepSimulation(state: GameState, input: InputState, rawDt: numbe
 
   // 5. Update Enemies (with attack token pool of max 5 simultaneous melee swings)
   updateEnemies(state, simDt);
+  if (state.outcome !== 'playing') return;
 
   // 6. Update Projectiles & Ground Hazards
   updateProjectilesAndHazards(state, simDt);
+  if (state.outcome !== 'playing') return;
+  settleWave(state);
 
   // Smooth camera follow hero
   const lerpFactor = 1 - Math.exp(-7.5 * dt);
@@ -2183,6 +2467,10 @@ function updateHero(state: GameState, input: InputState, dt: number): void {
   h.bagSwapLock = Math.max(0, h.bagSwapLock - dt);
   h.recallCd = Math.max(0, h.recallCd - dt);
   h.invulnTimer = Math.max(0, h.invulnTimer - dt);
+  if (h.silenceTimer) {
+    const remaining = h.silenceTimer - dt;
+    h.silenceTimer = remaining > 1e-9 ? remaining : 0;
+  }
   h.fazhengReversalCd = Math.max(0, h.fazhengReversalCd - dt);
 
   const prevHaste = h.hasteTimer > 0;
@@ -2198,6 +2486,7 @@ function updateHero(state: GameState, input: InputState, dt: number): void {
   for (let i = 0; i < 4; i++) {
     if (h.skillCooldowns[i] > 0) h.skillCooldowns[i] = Math.max(0, h.skillCooldowns[i] - dt);
   }
+  if (h.id === 'jiangwei' && h.skillCooldowns[1] < 1e-9 && qilinLimited(state.difficulty)) h.skillCooldowns[1] = 0;
   for (const key of Object.keys(h.consumableCds)) {
     if (h.consumableCds[key] > 0) h.consumableCds[key] = Math.max(0, h.consumableCds[key] - dt);
   }
@@ -2210,6 +2499,7 @@ function updateHero(state: GameState, input: InputState, dt: number): void {
     h.respawnTimer -= dt;
     if (h.respawnTimer <= 0) {
       h.dead = false;
+      h.silenceTimer = 0;
       h.x = HERO_SPAWN_POS.x;
       h.y = HERO_SPAWN_POS.y;
       h.hp = h.derived.maxHp;
@@ -2235,6 +2525,7 @@ function updateHero(state: GameState, input: InputState, dt: number): void {
       const tickDmg = h.derived.atk * 1.1 + h.derived.str * 3.2;
       dealAoeDamage(state, h.x, h.y, 175, tickDmg, 'pure', true, '#EF4444', {
         stun: h.derived.hasExclusive ? 0.45 : 0,
+        action: h.whirlwindAction,
       });
     }
   }
@@ -2242,8 +2533,8 @@ function updateHero(state: GameState, input: InputState, dt: number): void {
   // Dash motion
   if (h.dashingTimer > 0) {
     h.dashingTimer -= dt;
-    h.x = clamp(h.x + h.dashVx * dt, 70, WORLD_WIDTH - 70);
-    h.y = clamp(h.y + h.dashVy * dt, 70, WORLD_HEIGHT - 70);
+    h.x = clamp(h.x + h.dashVx * dt, HERO_WORLD_INSET, WORLD_WIDTH - HERO_WORLD_INSET);
+    h.y = clamp(h.y + h.dashVy * dt, HERO_WORLD_INSET, WORLD_HEIGHT - HERO_WORLD_INSET);
     spawnParticle(state, {
       x: h.x,
       y: h.y,
@@ -2259,39 +2550,41 @@ function updateHero(state: GameState, input: InputState, dt: number): void {
     return;
   }
 
-  // Movement: WASD overrides click-to-move
+  // Held movement overrides a destination.
   let mx = (input.right ? 1 : 0) - (input.left ? 1 : 0);
   let my = (input.down ? 1 : 0) - (input.up ? 1 : 0);
 
+  if (mx === 0 && my === 0 && input.direction) {
+    ({ x: mx, y: my } = input.direction);
+  }
+
   if (mx !== 0 || my !== 0) {
-    h.targetX = null;
-    h.targetY = null;
-    h.attackTargetId = null;
+    cancelMoveOrder(state);
     const len = Math.hypot(mx, my);
     mx /= len;
     my /= len;
     h.vx = mx * h.derived.moveSpeed;
     h.vy = my * h.derived.moveSpeed;
-    h.x = clamp(h.x + h.vx * dt, 70, WORLD_WIDTH - 70);
-    h.y = clamp(h.y + h.vy * dt, 70, WORLD_HEIGHT - 70);
+    h.x = clamp(h.x + h.vx * dt, HERO_WORLD_INSET, WORLD_WIDTH - HERO_WORLD_INSET);
+    h.y = clamp(h.y + h.vy * dt, HERO_WORLD_INSET, WORLD_HEIGHT - HERO_WORLD_INSET);
     h.facing = Math.atan2(my, mx);
     h.walkPhase += Math.hypot(h.vx * dt, h.vy * dt) * 0.065;
   } else {
     // Follow attack target or click destination
     if (h.attackTargetId) {
-      const target = state.enemies.find((e) => e.id === h.attackTargetId && !e.dying);
+      const target = state.enemies.find((e) => e.id === h.attackTargetId && !e.dying && e.hp > 0);
       if (target) {
         const d = dist(h.x, h.y, target.x, target.y);
         if (d > def.attackRange + target.radius - 10) {
-          h.targetX = target.x;
-          h.targetY = target.y;
+          h.targetX = clamp(target.x, HERO_WORLD_INSET, WORLD_WIDTH - HERO_WORLD_INSET);
+          h.targetY = clamp(target.y, HERO_WORLD_INSET, WORLD_HEIGHT - HERO_WORLD_INSET);
         } else {
           h.targetX = null;
           h.targetY = null;
           h.facing = Math.atan2(target.y - h.y, target.x - h.x);
         }
       } else {
-        h.attackTargetId = null;
+        cancelMoveOrder(state);
       }
     }
 
@@ -2299,19 +2592,21 @@ function updateHero(state: GameState, input: InputState, dt: number): void {
       const dx = h.targetX - h.x;
       const dy = h.targetY - h.y;
       const d = Math.hypot(dx, dy);
-      if (d > 8) {
-        const step = Math.min(d, h.derived.moveSpeed * dt);
-        h.vx = (dx / d) * h.derived.moveSpeed;
-        h.vy = (dy / d) * h.derived.moveSpeed;
-        h.x = clamp(h.x + (dx / d) * step, 70, WORLD_WIDTH - 70);
-        h.y = clamp(h.y + (dy / d) * step, 70, WORLD_HEIGHT - 70);
-        h.facing = Math.atan2(dy, dx);
-        h.walkPhase += step * 0.065;
-      } else {
-        h.vx = 0;
-        h.vy = 0;
+      if (d <= h.derived.moveSpeed * dt) {
+        h.x = h.targetX;
+        h.y = h.targetY;
         h.targetX = null;
         h.targetY = null;
+        h.vx = 0;
+        h.vy = 0;
+        h.walkPhase += d * 0.065;
+      } else {
+        h.vx = (dx / d) * h.derived.moveSpeed;
+        h.vy = (dy / d) * h.derived.moveSpeed;
+        h.x += h.vx * dt;
+        h.y += h.vy * dt;
+        h.facing = Math.atan2(dy, dx);
+        h.walkPhase += h.derived.moveSpeed * dt * 0.065;
       }
     } else {
       h.vx = 0;
@@ -2342,12 +2637,14 @@ function updateHero(state: GameState, input: InputState, dt: number): void {
 
       const isCrit = nextRandom(state) < h.derived.critChance;
       const dmg = Math.round(h.derived.atk * (isCrit ? h.derived.critMult : 1));
+      const action = beginDamageAction(state, 'hero', h, isCrit ? 'critical' : 'normal');
 
       if (def.attackRange > 180) {
         // Ranged hero bolt (Fa Zheng)
         state.projectiles.push({
           id: nextId(state, 'hproj'),
           fromPlayer: true,
+          damageAction: action,
           x: h.x,
           y: h.y,
           vx: Math.cos(h.facing) * 640,
@@ -2377,6 +2674,8 @@ function updateHero(state: GameState, input: InputState, dt: number): void {
           isCrit,
           h.derived.armorShred,
           true,
+          undefined,
+          action,
         );
         spawnParticle(state, {
           x: h.x + Math.cos(h.facing) * 38,
@@ -2401,6 +2700,7 @@ function updateHero(state: GameState, input: InputState, dt: number): void {
         );
 
         if (h.derived.cleavePct > 0) {
+          const cleaveAction = { ...action, impact: 'normal' } as const;
           const nearby = enemySpatialGrid.queryRadius(target.x, target.y, 125, queryScratch);
           for (const other of nearby) {
             if (other.id === target.id || other.dying) continue;
@@ -2413,6 +2713,8 @@ function updateHero(state: GameState, input: InputState, dt: number): void {
               false,
               0,
               true,
+              undefined,
+              cleaveAction,
             );
           }
         }
@@ -2429,7 +2731,8 @@ function updateHero(state: GameState, input: InputState, dt: number): void {
       const foe = findNearestEnemy(state, h.x, h.y, 260);
       if (foe) {
         const spiritDmg = Math.round(h.derived.atk * 0.65 * h.spirits.length);
-        applyDamageToEnemy(state, foe, spiritDmg, 'pure', true, false, 1, true);
+        const action = beginDamageAction(state, 'ally', { ...h, id: `${h.id}:spirits`, name: '五兽灵' });
+        applyDamageToEnemy(state, foe, spiritDmg, 'pure', true, false, 1, true, undefined, action);
         spawnBurst(state, foe.x, foe.y, '#34D399', 6, 110, 4);
       }
     }
@@ -2438,8 +2741,9 @@ function updateHero(state: GameState, input: InputState, dt: number): void {
 
 function updateWaveSystem(state: GameState, dt: number): void {
   if (state.waveState === 'countdown') {
-    state.waveTimer -= dt;
-    if (state.waveTimer <= 0) {
+    const remaining = state.waveTimer - dt;
+    state.waveTimer = remaining > 1e-9 ? remaining : 0;
+    if (state.waveTimer === 0) {
       buildWaveQueue(state);
     }
     return;
@@ -2454,55 +2758,49 @@ function updateWaveSystem(state: GameState, dt: number): void {
     if (state.spawnQueue[0].delay <= 0) {
       const next = state.spawnQueue.shift()!;
       spawnWaveUnit(state, next);
+      if (!state.spawnQueue.length) state.waveState = 'fighting';
     }
     return;
   }
+}
 
-  if (state.waveState === 'fighting') {
-    const aliveWaveMobs = state.enemies.some((e) => !e.isWild && !e.dying);
-    if (!aliveWaveMobs) {
-      const waveDef = WAVES[state.wave - 1];
-      const diff = DIFFICULTY_CONFIG[state.difficulty];
-      const goldReward = Math.round(waveDef.rewardGold * diff.rewardMult);
-      const woodReward = Math.round(waveDef.rewardWood * diff.rewardMult);
-      state.gold += goldReward;
-      state.wood += woodReward;
+function settleWave(state: GameState): void {
+  if (state.waveState !== 'fighting' || state.spawnQueue.length ||
+      state.enemies.some(e => !e.isWild && !e.dying)) return;
 
-      // Mengda New City per-wave tribute!
-      if (state.quests.newCityOpened) {
-        const ncGold = 1200 * state.quests.newCityLevel;
-        const ncWood = 12 * state.quests.newCityLevel;
-        state.gold += ncGold;
-        state.wood += ncWood;
-        spawnFloatingText(
-          state,
-          state.kongming.x,
-          state.kongming.y - 36,
-          `孟达新城进贡 +${ncGold}金 +${ncWood}木`,
-          '#F59E0B',
-          true,
-        );
-      }
-
-      pushSound(state, 'gold', 1.1);
-
-      if (state.wave >= state.totalWaves) {
-        finalizeOutcome(state, 'victory');
-        return;
-      }
-
-      pushBanner(
-        state,
-        `第 ${state.wave} 波告捷！`,
-        `赏金 +${goldReward}金 +${woodReward}木，12 秒后下一波来袭（可前往外围刷灵兽/铸神兵）`,
-        'jade',
-        4.2,
-      );
-      state.wave++;
-      state.waveState = 'countdown';
-      state.waveTimer = 12;
-    }
+  const cleared = state.wave;
+  const skip = state.quests.pendingSkip === cleared + 1 &&
+    cleared + 1 < state.totalWaves && !WAVES[cleared].boss;
+  state.quests.pendingSkip = null;
+  const last = cleared + Number(skip);
+  const factor = DIFFICULTY_CONFIG[state.difficulty].rewardMult;
+  let gold = 0;
+  let wood = 0;
+  for (let wave = cleared; wave <= last; wave++) {
+    gold += Math.round(WAVES[wave - 1].rewardGold * factor);
+    wood += Math.round(WAVES[wave - 1].rewardWood * factor);
   }
+  state.gold += gold;
+  state.wood += wood;
+  if (state.quests.newCityOpened) {
+    const level = state.quests.newCityLevel;
+    state.gold += level * 1200;
+    state.wood += level * 12;
+    spawnFloatingText(state, state.kongming.x, state.kongming.y - 36,
+      `孟达进贡 +${1200 * level}金 +${12 * level}木`, '#F59E0B', true);
+  }
+  pushSound(state, 'gold', 1.1);
+  if (cleared === state.totalWaves) {
+    state.waveState = 'cleared';
+    finalizeOutcome(state, 'victory');
+    return;
+  }
+  pushBanner(state, skip ? `第 ${cleared} 波告捷 · 跳过第 ${last} 波` : `第 ${cleared} 波告捷！`,
+    `赏金 +${gold}金 +${wood}木，12 秒后下一波来袭`, skip ? 'purple' : 'jade', 4.2);
+  state.wave = last + 1;
+  if (state.npcSession?.npcId === 'village_chief' && quizBand(cleared) !== quizBand(state.wave)) closeNpcSession(state);
+  state.waveState = 'countdown';
+  state.waveTimer = 12;
 }
 
 function updateDefenses(state: GameState, dt: number): void {
@@ -2520,6 +2818,7 @@ function updateDefenses(state: GameState, dt: number): void {
         state.projectiles.push({
           id: nextId(state, 'tproj'),
           fromPlayer: true,
+          damageAction: beginDamageAction(state, 'tower', t),
           x: t.x,
           y: t.y - 18,
           vx: Math.cos(ang) * 560,
@@ -2549,7 +2848,8 @@ function updateDefenses(state: GameState, dt: number): void {
     if (closeFoe) {
       state.kongming.attackTimer = 1.05;
       const kDmg = 95 + state.kongming.fortifyLevel * 65 + (state.kongming.guanluBlessed ? 280 : 0);
-      applyDamageToEnemy(state, closeFoe, kDmg, 'pure', true, false, 0, false);
+      const action = beginDamageAction(state, 'defense', { ...state.kongming, id: 'kongming', name: '诸葛亮' });
+      applyDamageToEnemy(state, closeFoe, kDmg, 'pure', true, false, 0, false, undefined, action);
       spawnBurst(state, closeFoe.x, closeFoe.y, '#34D399', 6, 100, 5);
     }
   }
@@ -2560,9 +2860,21 @@ function updateAllies(state: GameState, dt: number): void {
 
   for (let i = state.allies.length - 1; i >= 0; i--) {
     const a = state.allies[i];
-    a.ttl -= dt;
     a.hitFlash = Math.max(0, a.hitFlash - dt);
     a.attackAnim = Math.max(0, a.attackAnim - dt * 4);
+    if (a.teammate) {
+      const strike = advanceTeammate(state, a, dt);
+      if (strike) {
+        const { target, damage, type, shred } = strike;
+        const action = beginDamageAction(state, 'teammate', a);
+        const before = target.hp;
+        applyDamageToEnemy(state, target, damage, type, true, false, shred, false, undefined, action);
+        a.teammate.damage += before - target.hp;
+        if (target.dying) a.teammate.kills++;
+      }
+      continue;
+    }
+    a.ttl -= dt;
     if (a.ttl <= 0 || a.hp <= 0) {
       spawnBurst(state, a.x, a.y, a.color, 10, 120, 5);
       state.allies.splice(i, 1);
@@ -2591,7 +2903,8 @@ function updateAllies(state: GameState, dt: number): void {
         if (a.attackTimer <= 0) {
           a.attackTimer = 0.85;
           a.attackAnim = 1.0;
-          applyDamageToEnemy(state, foe, a.atk, 'physical', true, false, 0, false);
+          const action = beginDamageAction(state, 'ally', a);
+          applyDamageToEnemy(state, foe, a.atk, 'physical', true, false, 0, false, undefined, action);
         }
       }
     } else if (a.kind === 'illusion' && !state.hero.dead) {
@@ -2608,17 +2921,18 @@ function updateAllies(state: GameState, dt: number): void {
   }
 }
 
-function updateEnemies(state: GameState, dt: number): void {
-  // Crowd attack token pool (max 5 simultaneous melee attackers for fair readability)
-  let meleeTokens = 5;
+function compareEnemyId(left: EnemyEntity, right: EnemyEntity): number {
+  return left.id < right.id ? -1 : left.id > right.id ? 1 : 0;
+}
 
+function updateEnemyStatus(state: GameState, dt: number): void {
+  const burnHits: EnemyEntity[] = [];
   for (let i = state.enemies.length - 1; i >= 0; i--) {
     const e = state.enemies[i];
     e.hitFlash = Math.max(0, e.hitFlash - dt);
     e.attackAnim = Math.max(0, e.attackAnim - dt * 4);
     e.slowTimer = Math.max(0, e.slowTimer - dt);
     e.silenceTimer = Math.max(0, e.silenceTimer - dt);
-    e.stunTimer = Math.max(0, e.stunTimer - dt);
 
     if (e.dying) {
       e.deathTimer -= dt;
@@ -2629,12 +2943,71 @@ function updateEnemies(state: GameState, dt: number): void {
     if (e.burnTimer > 0) {
       e.burnTimer -= dt;
       if (Math.floor((e.burnTimer + dt) * 2) !== Math.floor(e.burnTimer * 2)) {
-        applyDamageToEnemy(state, e, Math.round(e.burnDps * 0.5), 'magic', true, false, 0, false);
-        if (e.dying) continue;
+        burnHits.push(e);
       }
     }
+  }
 
-    if (e.stunTimer > 0) continue;
+  burnHits.sort(compareEnemyId);
+  for (const e of burnHits) {
+    const action = beginDamageAction(state, 'ongoing', { id: 'burn', name: '灼烧', x: e.x, y: e.y });
+    applyDamageToEnemy(state, e, Math.round(e.burnDps * 0.5), 'magic', true, false, 0, false, undefined, action);
+  }
+}
+
+function mysticHealingLimit(state: GameState): number | null {
+  if (state.wave === WAVES.length && state.difficulty !== 'casual') return MYSTIC_HEAL.finalWaveCapPercent;
+  if (state.difficulty === 'standard' && (state.wave === 16 || state.wave === 17)) return MYSTIC_HEAL.lateWaveCapPercent;
+  return null;
+}
+
+function healNearbyEnemies(state: GameState, caster: EnemyEntity): void {
+  const limit = mysticHealingLimit(state);
+  const nearby = enemySpatialGrid.queryRadius(caster.x, caster.y, MYSTIC_HEAL.radius, queryScratch);
+  for (const target of nearby) {
+    if (target.isWild || target.dying || target.hp <= 0 || target.hp >= target.maxHp) continue;
+
+    const healing = target.mysticHealing;
+    const cap = limit === null ? null : Math.floor(target.maxHp * limit / 100);
+    const received = healing?.received ?? 0;
+    const restored = Math.min(
+      target.maxHp - target.hp,
+      Math.round(target.maxHp * MYSTIC_HEAL.healPercent / 100),
+      cap === null ? Infinity : cap - received,
+    );
+    if (restored <= 0) continue;
+
+    target.hp += restored;
+    if (healing) {
+      healing.received += restored;
+    } else {
+      target.mysticHealing = {
+        received: restored,
+        cap,
+        firstLink: {
+          sourceId: caster.id,
+          x: caster.x,
+          y: caster.y,
+          expiresAt: state.elapsed + MYSTIC_HEAL.linkSeconds,
+        },
+      };
+    }
+  }
+  spawnBurst(state, caster.x, caster.y, '#C084FC', 8, 95, 5);
+}
+
+function updateEnemies(state: GameState, dt: number): void {
+  updateEnemyStatus(state, dt);
+  const due: EnemyEntity[] = [];
+  for (const e of state.enemies) {
+    if (e.dying || e.hp <= 0) continue;
+    const activeDt = Math.max(0, dt - e.stunTimer);
+    e.stunTimer = Math.max(0, e.stunTimer - dt);
+    // A late entrant locks armor on arrival even while the caster is stunned.
+    if (e.stunTimer > 0) {
+      if (e.bossCast) advanceBossCast(state, e, e.bossCast, 0);
+      continue;
+    }
 
     // Boss phase-2 rage at 45% HP
     if (e.isBoss && !e.isWild && !e.phase2Triggered && e.hp / e.maxHp < 0.45) {
@@ -2642,17 +3015,30 @@ function updateEnemies(state: GameState, dt: number): void {
       e.atk = Math.round(e.atk * 1.25);
       e.speed *= 1.15;
       spawnBurst(state, e.x, e.y, '#EF4444', 24, 210, 7);
-      pushBanner(state, `${e.name} · 狂暴二阶段！`, '攻击速度与技能威力大幅提升，请留意红圈预警！', 'crimson', 3.5);
+      pushBanner(state, `${e.name} · 狂暴二阶段！`, '生命低于45%，攻击提高25%，移速提高15%！', 'crimson', 3.5);
     }
 
-    // Active skill telegraph execution (0.6-0.75s warning before big hit)
-    if (e.telegraphTimer > 0) {
-      e.telegraphTimer -= dt;
-      if (e.telegraphTimer <= 0) {
-        executeEnemyTelegraphedSkill(state, e);
-      }
-      continue;
+    if (e.bossCast) {
+      const result = advanceBossCast(state, e, e.bossCast, activeDt);
+      if (result === 'relocked') pushSound(state, 'warning');
+      if (result === 'due') due.push(e);
+    } else if (e.telegraphTimer > 0) {
+      advanceTelegraph(e, activeDt, state.timeScale);
+      if (e.telegraphTimer === 0) due.push(e);
     }
+  }
+
+  const fired = due.length > 0 ? new Set(due) : undefined;
+  if (fired) {
+    resolveEnemyTelegraphBatch(state, due);
+    if (state.outcome !== 'playing') return;
+  }
+
+  // Crowd attack token pool (max 5 simultaneous melee attackers for fair readability)
+  let meleeTokens = 5;
+  for (let i = state.enemies.length - 1; i >= 0; i--) {
+    const e = state.enemies[i];
+    if (e.dying || e.hp <= 0 || e.stunTimer > 0 || e.bossCast || e.telegraphTimer > 0 || fired?.has(e)) continue;
 
     // Wild camps stay home until hero provokes or enters leash radius
     if (e.isWild) {
@@ -2679,12 +3065,8 @@ function updateEnemies(state: GameState, dt: number): void {
         e.skillTimer -= dt;
         if (e.skillTimer <= 0 && dHero < 260) {
           e.skillTimer = e.skillInterval;
-          e.telegraphTimer = e.telegraphMax;
-          e.telegraphX = state.hero.x;
-          e.telegraphY = state.hero.y;
-          e.telegraphRadius = 115;
-          e.telegraphKind = 'circle';
-          spawnFloatingText(state, e.x, e.y - 26, '蓄力预警!', '#F87171', false);
+          beginTelegraph(state, e, { kind: 'circle', x: state.hero.x, y: state.hero.y, radius: 115 });
+          pushSound(state, 'warning');
           continue;
         }
       }
@@ -2736,7 +3118,7 @@ function updateEnemies(state: GameState, dt: number): void {
         targetObj = state.hero;
       } else {
         for (const a of state.allies) {
-          if (a.hp > 0 && dist(e.x, e.y, a.x, a.y) < 180) {
+          if (a.hp > 0 && (!a.teammate || teammatesReady(state)) && dist(e.x, e.y, a.x, a.y) < 180) {
             targetKind = 'ally';
             targetObj = a;
             chosenAlly = a;
@@ -2748,7 +3130,7 @@ function updateEnemies(state: GameState, dt: number): void {
       // Ranged / front units attack blocking towers
       if (targetKind === 'waypoint') {
         for (const t of state.towers) {
-          if (t.hp > 0 && dist(e.x, e.y, t.x, t.y) < Math.max(150, e.range)) {
+          if (canTargetTower(e, t)) {
             targetKind = 'tower';
             targetObj = t;
             chosenTower = t;
@@ -2771,29 +3153,16 @@ function updateEnemies(state: GameState, dt: number): void {
       if (e.skillTimer <= 0) {
         if (e.policy === 'mystic_support') {
           e.skillTimer = e.skillInterval;
-          const near = enemySpatialGrid.queryRadius(e.x, e.y, 200, queryScratch);
-          for (const allyMob of near) {
-            if (!allyMob.isWild && !allyMob.dying) {
-              allyMob.hp = Math.min(allyMob.maxHp, allyMob.hp + Math.round(allyMob.maxHp * 0.14));
-            }
-          }
-          spawnBurst(state, e.x, e.y, '#C084FC', 8, 95, 5);
+          healNearbyEnemies(state, e);
         } else if (e.isBoss && targetKind !== 'waypoint') {
           e.skillTimer = e.skillInterval;
-          e.telegraphTimer = e.telegraphMax;
-          e.telegraphX = targetObj.x;
-          e.telegraphY = targetObj.y;
-          e.telegraphRadius = e.skillType === 'bahuang_cataclysm' ? 195 : 150;
-          e.telegraphKind = 'circle';
-          spawnFloatingText(state, e.x, e.y - 30, `${e.name} 蓄力!`, '#F87171', true);
+          beginBossCast(state, e, targetObj);
+          pushSound(state, 'warning');
           continue;
         } else if (e.policy === 'cavalry_charger' && targetKind !== 'waypoint') {
           e.skillTimer = e.skillInterval;
-          e.telegraphTimer = 0.5;
-          e.telegraphX = targetObj.x;
-          e.telegraphY = targetObj.y;
-          e.telegraphRadius = 75;
-          e.telegraphKind = 'line';
+          beginTelegraph(state, e, { kind: 'line', x: targetObj.x, y: targetObj.y, radius: 75 });
+          pushSound(state, 'warning');
           continue;
         }
       }
@@ -2840,6 +3209,7 @@ function updateEnemies(state: GameState, dt: number): void {
             state.projectiles.push({
               id: nextId(state, 'eproj'),
               fromPlayer: false,
+              source: { id: e.id, name: e.name },
               x: e.x,
               y: e.y,
               vx: Math.cos(e.facing) * 370,
@@ -2861,13 +3231,14 @@ function updateEnemies(state: GameState, dt: number): void {
             hurtHero(state, e.atk, e);
           } else if (targetKind === 'kongming') {
             hurtKongming(state, e.atk, e);
+            if (state.outcome !== 'playing') return;
           } else if (targetKind === 'ally' && chosenAlly) {
             const mult = computeArmorMultiplier(chosenAlly.armor);
             const dmg = Math.max(1, Math.round(e.atk * mult));
-            chosenAlly.hp -= dmg;
-            chosenAlly.hitFlash = 0.07;
+            damageAlly(chosenAlly, dmg);
             if (chosenAlly.reflectPct > 0) {
-              applyDamageToEnemy(state, e, Math.round(e.atk * chosenAlly.reflectPct), 'pure', true, false, 0, false);
+              const action = beginDamageAction(state, 'reflect', chosenAlly);
+              applyDamageToEnemy(state, e, Math.round(e.atk * chosenAlly.reflectPct), 'pure', true, false, 0, false, undefined, action);
             }
           } else if (targetKind === 'tower' && chosenTower) {
             chosenTower.hp = Math.max(0, chosenTower.hp - e.atk);
@@ -2878,25 +3249,92 @@ function updateEnemies(state: GameState, dt: number): void {
   }
 }
 
-function executeEnemyTelegraphedSkill(state: GameState, e: EnemyEntity): void {
-  const tx = e.telegraphX;
-  const ty = e.telegraphY;
-  const rad = e.telegraphRadius;
-  const heavyDmg = Math.round(e.atk * 2.25);
+type TelegraphImpact = {
+  attacker: EnemyEntity;
+  heroDamage: number;
+  kongmingDamage: number;
+  reflection: number;
+  allyDamage: number;
+  allies: AllySummon[];
+};
 
-  if (e.telegraphKind === 'line') {
-    // Cavalry charge dash
-    e.x = clamp(tx, 90, WORLD_WIDTH - 90);
-    e.y = clamp(ty, 90, WORLD_HEIGHT - 90);
+function resolveEnemyTelegraphBatch(state: GameState, due: EnemyEntity[]): void {
+  due.sort(compareEnemyId);
+  let moved = false;
+  for (const e of due) {
+    if (e.telegraphKind !== 'line' && e.telegraphKind !== 'capsule') continue;
+    e.x = e.telegraphKind === 'capsule' ? e.telegraphX : clamp(e.telegraphX, 90, WORLD_WIDTH - 90);
+    e.y = e.telegraphKind === 'capsule' ? e.telegraphY : clamp(e.telegraphY, 90, WORLD_HEIGHT - 90);
+    moved = true;
+  }
+  if (moved) refreshEnemyGrid(state);
+
+  const impacts = due.map((e) => executeEnemyTelegraphedSkill(state, e));
+  const hits: GameState['lastTelegraphHits'] = [];
+  state.lastTelegraphHits = hits;
+  const record = (source: EnemyEntity, targetId: string, hpDamage: number, shieldDamage = 0) => {
+    if (hpDamage + shieldDamage <= 0) return;
+    hits.push({
+      sourceId: source.id, castId: source.castId, stage: source.bossCast?.stage ?? 1,
+      targetId, hpDamage, shieldDamage, elapsed: state.elapsed,
+    });
+  };
+  let largestHeroHit = 0;
+  let lethalHeroAttacker: EnemyEntity | undefined;
+  for (const impact of impacts) {
+    if (impact.heroDamage > 0) {
+      if (impact.attacker.bossCast && impact.attacker.skillType === 'meteor_silence') {
+        state.hero.silenceTimer = 1.2;
+      }
+      const actual = applyHeroHit(state, impact.heroDamage);
+      record(impact.attacker, state.hero.id, actual);
+      largestHeroHit = Math.max(largestHeroHit, actual);
+      if (actual > 0 && state.hero.hp === 0) lethalHeroAttacker = impact.attacker;
+    }
+    if (impact.kongmingDamage > 0) {
+      const { hp, shield } = state.kongming;
+      applyKongmingHit(state, impact.kongmingDamage, impact.attacker);
+      record(impact.attacker, 'kongming', hp - state.kongming.hp, shield - state.kongming.shield);
+    }
+    for (const ally of impact.allies) {
+      const before = ally.hp;
+      damageAlly(ally, impact.allyDamage);
+      record(impact.attacker, ally.id, before - ally.hp);
+    }
   }
 
-  spawnBurst(state, tx, ty, '#EF4444', 20, 190, 7);
+  const pendingDeaths: EnemyEntity[] = [];
+  resolveHeroHits(state, largestHeroHit, lethalHeroAttacker, pendingDeaths);
+  for (const impact of impacts) {
+    reflectKongmingHit(state, impact.reflection, impact.attacker, pendingDeaths);
+  }
+  pendingDeaths.sort(compareEnemyId);
+  for (const e of pendingDeaths) handleEnemyDeath(state, e);
+  for (const e of due) finishBossStage(e);
+  if (state.kongming.hp <= 0) finalizeOutcome(state, 'defeat');
+}
+
+function executeEnemyTelegraphedSkill(state: GameState, e: EnemyEntity): TelegraphImpact {
+  const zone = zoneOf(e);
+  const { x: tx, y: ty, radius: rad } = zone;
+  pushSound(state, 'danger_impact');
+  const damage = stageDamage(state, e);
+  if (zone.kind === 'ring') {
+    const r = (rad + zone.innerRadius) / 2;
+    for (const offset of [-r, r]) {
+      spawnBurst(state, tx + offset, ty, '#EF4444', 5, 90, 7);
+      spawnBurst(state, tx, ty + offset, '#EF4444', 5, 90, 7);
+    }
+  } else {
+    spawnBurst(state, tx, ty, '#EF4444', 20, 190, 7);
+  }
   spawnParticle(state, {
     x: tx,
     y: ty,
     vx: 0,
     vy: 0,
     size: rad,
+    dangerImpact: { skillType: e.skillType, zone },
     color: '#EF4444',
     maxLife: 0.35,
     gravity: 0,
@@ -2905,20 +3343,30 @@ function executeEnemyTelegraphedSkill(state: GameState, e: EnemyEntity): void {
   });
   state.cameraTrauma = Math.min(1, state.cameraTrauma + 0.32);
 
-  if (!state.hero.dead && dist(tx, ty, state.hero.x, state.hero.y) <= rad + 22) {
-    hurtHero(state, heavyDmg, e);
-  }
-  if (dist(tx, ty, state.kongming.x, state.kongming.y) <= rad + 30) {
-    hurtKongming(state, Math.round(heavyDmg * 0.7), e);
-  }
-  for (const a of state.allies) {
-    if (dist(tx, ty, a.x, a.y) <= rad + 20) {
-      a.hp -= Math.round(heavyDmg * 0.75);
-    }
+  const hero = state.hero;
+  const kongming = state.kongming;
+  const hitsHero = !hero.dead && hero.hp > 0 && hero.invulnTimer <= 0 && containsPoint(zone, hero);
+  const hitsKongming = kongming.hp > 0 && kongming.invulnTimer <= 0 && containsPoint(zone, kongming, 30);
+  return {
+    attacker: e,
+    heroDamage: hitsHero ? damage.heroDamage ?? 0 : 0,
+    kongmingDamage: hitsKongming ? damage.kongmingDamage : 0,
+    reflection: hitsKongming ? damage.reflection : 0,
+    allyDamage: damage.allyDamage,
+    allies: state.allies.filter(ally => ally.hp > 0 && (!ally.teammate || teammatesReady(state)) && containsPoint(zone, ally, 20))
+      .sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+  };
+}
+
+function refreshEnemyGrid(state: GameState): void {
+  enemySpatialGrid.clear();
+  for (const e of state.enemies) {
+    if (!e.dying) enemySpatialGrid.insert(e);
   }
 }
 
 function updateProjectilesAndHazards(state: GameState, dt: number): void {
+  if (state.projectiles.length || state.hazards.length) refreshEnemyGrid(state);
   for (let i = state.projectiles.length - 1; i >= 0; i--) {
     const p = state.projectiles[i];
     p.ttl -= dt;
@@ -2940,6 +3388,7 @@ function updateProjectilesAndHazards(state: GameState, dt: number): void {
           dealAoeDamage(state, p.x, p.y, p.aoeRadius, p.damage, p.damageType, p.piercesMagicImmunity, p.color, {
             slow: p.slowDuration,
             armorShred: p.armorShred,
+            action: p.damageAction,
           });
           consumed = true;
           break;
@@ -2953,6 +3402,8 @@ function updateProjectilesAndHazards(state: GameState, dt: number): void {
             false,
             p.armorShred ?? 0,
             true,
+            undefined,
+            p.damageAction,
           );
           if (p.slowDuration) e.slowTimer = Math.max(e.slowTimer, p.slowDuration);
           if (p.kind !== 'frost_wave') {
@@ -2963,16 +3414,23 @@ function updateProjectilesAndHazards(state: GameState, dt: number): void {
       }
       if (consumed) state.projectiles.splice(i, 1);
     } else {
-      // Enemy projectile hits hero or Kongming or tower
       let hit = false;
       if (!state.hero.dead && dist(p.x, p.y, state.hero.x, state.hero.y) < 28) {
         hurtHero(state, p.damage);
         hit = true;
       } else if (dist(p.x, p.y, state.kongming.x, state.kongming.y) < 42) {
-        hurtKongming(state, p.damage);
+        hurtKongming(state, p.damage, undefined, p.source);
+        if (state.outcome !== 'playing') return;
         hit = true;
       } else {
-        for (const t of state.towers) {
+        for (const a of state.allies) {
+          if (a.teammate && a.hp > 0 && teammatesReady(state) && dist(p.x, p.y, a.x, a.y) < 26) {
+            damageAlly(a, Math.max(1, Math.round(p.damage * computeArmorMultiplier(a.armor))));
+            hit = true;
+            break;
+          }
+        }
+        if (!hit) for (const t of state.towers) {
           if (t.hp > 0 && dist(p.x, p.y, t.x, t.y) < 34) {
             t.hp = Math.max(0, t.hp - p.damage);
             hit = true;
@@ -2993,19 +3451,21 @@ function updateProjectilesAndHazards(state: GameState, dt: number): void {
       continue;
     }
     if (hz.tickTimer <= 0) {
-      hz.tickTimer = 0.5;
+      hz.tickTimer = HAZARD_TICK_SECONDS;
       const near = enemySpatialGrid.queryRadius(hz.x, hz.y, hz.radius + 20, queryScratch);
       for (const e of near) {
         if (e.dying) continue;
         applyDamageToEnemy(
           state,
           e,
-          Math.round(hz.dps * 0.5),
+          hazardTickDamage(hz.dps),
           hz.kind === 'fire_oil' ? 'pure' : 'magic',
           !!hz.piercesMagicImmunity,
           false,
           hz.kind === 'bagua_field' ? 2 : 0,
           true,
+          undefined,
+          hz.damageAction,
         );
         if (hz.slowPct) e.slowTimer = Math.max(e.slowTimer, 0.75);
       }
@@ -3028,18 +3488,26 @@ export function buildHudSnapshot(state: GameState): HudSnapshot {
   }
 
   return {
+    difficulty: state.difficulty,
     wave: state.wave,
     totalWaves: state.totalWaves,
     waveName: waveDef?.name ?? '',
     waveState: state.waveState,
     waveTimer: state.waveTimer,
+    openingAvailable: isOpeningAvailable(state),
+    openingTowerReady: isOpeningTowerReady(state),
+    openingChoice: state.opening?.choice ?? null,
+    openingTowerKills: state.opening?.towerKills.length ?? 0,
+    openingFeedback: getOpeningFeedback(state),
     timeScale: state.timeScale,
     elapsed: state.elapsed,
     gold: Math.round(state.gold),
     wood: Math.round(state.wood),
-    elixir: state.elixir,
+    elixir: normalizeElixir(state.elixir),
     maxElixir: state.maxElixir,
     mandateHand: [...state.mandateHand] as [MandateCardId, MandateCardId, MandateCardId],
+    mandateChoice: state.mandateChoice,
+    mandateVersion: state.mandateVersion,
     mandateCds: { ...state.mandateCds },
     mandateLevel: state.mandateLevel,
     kills: state.kills,
@@ -3077,6 +3545,7 @@ export function buildHudSnapshot(state: GameState): HudSnapshot {
       rage: Math.round(state.hero.rage),
       musouTimer: state.hero.musouTimer,
       invulnTimer: state.hero.invulnTimer,
+      silenceTimer: state.hero.silenceTimer ?? 0,
       dead: state.hero.dead,
       respawnTimer: state.hero.respawnTimer,
       skillCooldowns: [...state.hero.skillCooldowns] as [number, number, number, number],
@@ -3107,6 +3576,8 @@ export function buildHudSnapshot(state: GameState): HudSnapshot {
           hp: Math.round(activeBoss.hp),
           maxHp: Math.round(activeBoss.maxHp),
           magicImmune: activeBoss.magicImmune,
+          stage: activeBoss.bossCast?.stage ?? 0,
+          betweenStages: (activeBoss.bossCast?.gap ?? 0) > 0,
         }
       : null,
     banners: state.banners.map((b) => ({ ...b })),
